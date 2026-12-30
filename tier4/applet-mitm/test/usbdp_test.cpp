@@ -35,8 +35,8 @@ int main() {
     for (const auto &r : dp::kUsbRules) {
         if (dp::VersionMatches(fw_20_1, r.min_fw, r.max_fw)) { ++usb_matches_20; }
     }
-    /* Expect: force_dp_mode_c + bypass_dock_vid + bypass_dp_pin_d_req + bypass_dock_vdm_query = 4 */
-    Check(usb_matches_20 == 4, "HOS 20.1.0 should match exactly 4 usb rules");
+    /* Expect: 7 rules matching 15.0.0+ */
+    Check(usb_matches_20 == 7, "HOS 20.1.0 should match exactly 7 usb rules");
 
     /* 2b. Verify Phase 2 usb bypass rules (bypass_dock_vid, bypass_dp_pin_d_req, bypass_dock_vdm_query) */
     {

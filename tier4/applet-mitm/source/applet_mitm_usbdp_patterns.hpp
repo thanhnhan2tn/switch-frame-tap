@@ -107,6 +107,9 @@ namespace ams::mitm::applet::usbdp {
     constexpr bool CbzCond(uint32_t inst)  { return (inst >> 24) == 0x34u; }
     constexpr bool TbnzCond(uint32_t inst) { return (inst >> 24) == 0x37u; }
     constexpr bool BlCond(uint32_t inst)   { return (inst >> 26) == 0x25u; } /* 0x94..0x97 = BL */
+    constexpr bool AddImmCond(uint32_t inst){ return (inst >> 24) == 0x11u; }
+    constexpr bool MovRegCond(uint32_t inst){ return (inst >> 24) == 0x2Au; }
+    constexpr bool BfiCond(uint32_t inst)  { return (inst >> 24) == 0x33u; }
     constexpr bool BicW8W8WmLsr2Cond(uint32_t inst) { return (inst & 0xFFE0FFFFu) == 0x0A600908u; }
 
     constexpr PatchData Nop1Data{ "0x1F2003D5" };
@@ -118,6 +121,9 @@ namespace ams::mitm::applet::usbdp {
     constexpr PatchData B_Plus0x48Data{ "0x12000014" };  /* B +0x48 (cbz w0, 0x52008 -> b 0x52008) */
     constexpr PatchData B_Plus0x1CData{ "0x07000014" };  /* B +0x1C (tbnz w8, #19, 0x528a0 -> b 0x528a0) */
     constexpr PatchData MovW0_1Data{ "0x20008052" };     /* MOV W0, #1 (skip Nintendo dock VDM query) */
+    constexpr PatchData MovW0_0Data{ "0xE0031F2A" };     /* MOV W0, WZR (already DFP is success) */
+    constexpr PatchData UbfxW1W8_8_1Data{ "0x01210853" };/* UBFX W1, W8, #8, #1 (DeviceType=1 iff DP active) */
+    constexpr PatchData OrrW8_0x200Data{ "0x08011732" }; /* ORR W8, W8, #0x200 (set DockReady bit 9) */
 
     constexpr PatchData Nop1Patch(uint32_t)        { return Nop1Data; }
     constexpr PatchData Nop5Patch(uint32_t)        { return Nop5Data; }
@@ -128,6 +134,9 @@ namespace ams::mitm::applet::usbdp {
     constexpr PatchData B_Plus0x48Patch(uint32_t)  { return B_Plus0x48Data; }
     constexpr PatchData B_Plus0x1CPatch(uint32_t)  { return B_Plus0x1CData; }
     constexpr PatchData MovW0_1Patch(uint32_t)     { return MovW0_1Data; }
+    constexpr PatchData MovW0_0Patch(uint32_t)     { return MovW0_0Data; }
+    constexpr PatchData UbfxW1W8_8_1Patch(uint32_t){ return UbfxW1W8_8_1Data; }
+    constexpr PatchData OrrW8_0x200Patch(uint32_t) { return OrrW8_0x200Data; }
 
     constexpr bool Nop1Applied(const uint8_t *d, uint32_t i)         { return Nop1Patch(i).Cmp(d); }
     constexpr bool Nop5Applied(const uint8_t *d, uint32_t i)         { return Nop5Patch(i).Cmp(d); }
@@ -138,6 +147,9 @@ namespace ams::mitm::applet::usbdp {
     constexpr bool B_Plus0x48Applied(const uint8_t *d, uint32_t i)   { return B_Plus0x48Patch(i).Cmp(d); }
     constexpr bool B_Plus0x1CApplied(const uint8_t *d, uint32_t i)   { return B_Plus0x1CPatch(i).Cmp(d); }
     constexpr bool MovW0_1Applied(const uint8_t *d, uint32_t i)      { return MovW0_1Patch(i).Cmp(d); }
+    constexpr bool MovW0_0Applied(const uint8_t *d, uint32_t i)      { return MovW0_0Patch(i).Cmp(d); }
+    constexpr bool UbfxW1W8_8_1Applied(const uint8_t *d, uint32_t i) { return UbfxW1W8_8_1Patch(i).Cmp(d); }
+    constexpr bool OrrW8_0x200Applied(const uint8_t *d, uint32_t i)  { return OrrW8_0x200Patch(i).Cmp(d); }
 
     constexpr uint64_t TidNvServices = 0x0100000000000019ull;
     constexpr uint64_t TidUsb        = 0x0100000000000006ull;
@@ -191,6 +203,15 @@ namespace ams::mitm::applet::usbdp {
         { "15.0.0+ bypass_dock_vdm_query", PatchToggle::ForceDpModeC,
           "0x2800805268D60339E00313AA....E0000036", 12, 0,
           BlCond, MovW0_1Patch, MovW0_1Applied, MakeHosVersion(15,0,0), FwVerAny },
+        { "15.0.0+ bypass_dr_swap_already_dfp", PatchToggle::ForceDpModeC,
+          "0x68226479080518121F010871C100005400001811", 16, 0,
+          AddImmCond, MovW0_0Patch, MovW0_0Applied, MakeHosVersion(15,0,0), FwVerAny },
+        { "15.0.0+ spoof_dock_on_dp_active", PatchToggle::ForceDpModeC,
+          "0xE1031F2A38008052E9BF9F5229FCBF72", 0, 0,
+          MovRegCond, UbfxW1W8_8_1Patch, UbfxW1W8_8_1Applied, MakeHosVersion(15,0,0), FwVerAny },
+        { "15.0.0+ spoof_dock_ready_bit9", PatchToggle::ForceDpModeC,
+          "0x880240B928051633880200B9", 4, 0,
+          BfiCond, OrrW8_0x200Patch, OrrW8_0x200Applied, MakeHosVersion(15,0,0), FwVerAny },
     };
 
     inline bool VersionMatches(uint32_t fw, uint32_t min_fw, uint32_t max_fw) {

@@ -202,6 +202,96 @@ namespace ams::mitm::applet::usbdp {
             }
         }
 
+        bool AppendFs(const char *path, const void *data, size_t size) {
+            fs::FileHandle f;
+            if (R_FAILED(fs::OpenFile(std::addressof(f), path, fs::OpenMode_Write | fs::OpenMode_AllowAppend))) {
+                return false;
+            }
+            s64 fsz = 0;
+            if (R_FAILED(fs::GetFileSize(std::addressof(fsz), f))) {
+                fs::CloseFile(f);
+                return false;
+            }
+            const Result rc = fs::WriteFile(f, fsz, data, size, fs::WriteOption::Flush);
+            fs::CloseFile(f);
+            return R_SUCCEEDED(rc);
+        }
+
+        struct UsbPdStatus {
+            u32 flags;
+            u32 reserved04;
+            u32 voltage_mv;
+            u32 current_ma;
+            u16 vid;
+            u16 pid;
+        };
+        static_assert(sizeof(UsbPdStatus) == 0x14);
+
+        bool QueryUsbPdStatus(UsbPdStatus *out, ::Result *out_rc) {
+            Service mgr{};
+            ::Result rc = ::smGetService(&mgr, "usb:pd");
+            if (R_FAILED(rc)) {
+                if (out_rc) { *out_rc = rc; }
+                return false;
+            }
+            Service sess{};
+            rc = serviceDispatch(&mgr, 0, .out_num_objects = 1, .out_objects = &sess);
+            ::serviceClose(&mgr);
+            if (R_FAILED(rc)) {
+                if (out_rc) { *out_rc = rc; }
+                return false;
+            }
+            std::memset(out, 0, sizeof(*out));
+            rc = serviceDispatchOut(&sess, 2, *out);
+            ::serviceClose(&sess);
+            if (out_rc) { *out_rc = rc; }
+            return R_SUCCEEDED(rc);
+        }
+
+        alignas(os::ThreadStackAlignment) constinit u8 g_pd_mon_stack[0x4000] = {};
+        constinit os::ThreadType g_pd_mon_thread{};
+        constinit bool g_pd_mon_started = false;
+
+        void PdMonitorThread(void *) {
+            int last_charger = -1;
+            u32 last_flags = 0xFFFFFFFFu;
+            ::Result last_pd_rc = 0xFFFFFFFFu;
+            for (int sec = 0; sec < 180; sec += 2) {
+                os::SleepThread(TimeSpan::FromSeconds(2));
+                PsmChargerType chg = PsmChargerType_Unconnected;
+                if (R_SUCCEEDED(::psmInitialize())) {
+                    static_cast<void>(::psmGetChargerType(&chg));
+                    ::psmExit();
+                }
+                UsbPdStatus st{};
+                ::Result pd_rc = 0;
+                const bool pd_ok = QueryUsbPdStatus(&st, &pd_rc);
+                const bool changed = (static_cast<int>(chg) != last_charger) ||
+                                     (pd_ok && st.flags != last_flags) ||
+                                     (!pd_ok && pd_rc != last_pd_rc);
+                if (changed) {
+                    last_charger = static_cast<int>(chg);
+                    if (pd_ok) { last_flags = st.flags; } else { last_pd_rc = pd_rc; }
+                    char line[256];
+                    const int len = std::snprintf(
+                        line, sizeof(line),
+                        "live[+%ds]: charger=%d pd_ok=%d pd_rc=0x%x flags=0x%08x (dp=%u dr=%u src=%u bit9=%u devtype=%u) %umV %umA vid=0x%04x pid=0x%04x\n",
+                        sec + 2, static_cast<int>(chg), pd_ok ? 1 : 0, pd_rc,
+                        st.flags,
+                        (st.flags >> 8) & 1u,
+                        (st.flags >> 2) & 3u,
+                        (st.flags >> 4) & 1u,
+                        (st.flags >> 9) & 1u,
+                        (st.flags >> 17) & 0xFu,
+                        st.voltage_mv, st.current_ma, st.vid, st.pid);
+                    if (len > 0) {
+                        static_cast<void>(AppendFs(DiagLogPath, line, static_cast<size_t>(len)));
+                    }
+                    LogLine("usbdp: %s", line);
+                }
+            }
+        }
+
         void ClearDiagDumpInConfig() {
             fs::FileHandle rf{};
             if (R_FAILED(fs::OpenFile(std::addressof(rf), CfgPath, fs::OpenMode_Read))) { return; }
@@ -302,6 +392,15 @@ namespace ams::mitm::applet::usbdp {
 
         if (cfg.diag_dump) {
             ClearDiagDumpInConfig();
+        }
+
+        if (cfg.dp_monitor && !g_pd_mon_started) {
+            if (R_SUCCEEDED(os::CreateThread(std::addressof(g_pd_mon_thread), PdMonitorThread, nullptr,
+                                             g_pd_mon_stack, sizeof(g_pd_mon_stack),
+                                             os::DefaultThreadPriority))) {
+                g_pd_mon_started = true;
+                os::StartThread(std::addressof(g_pd_mon_thread));
+            }
         }
     }
 

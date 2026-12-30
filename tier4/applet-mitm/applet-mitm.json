@@ -46,7 +46,8 @@
         "audrec:u",
         "audout:u",
         "psm",
-        "set:sys"
+        "set:sys",
+        "usb:pd"
     ],
     "service_host": [
         "vi:u",
