@@ -35,8 +35,58 @@ int main() {
     for (const auto &r : dp::kUsbRules) {
         if (dp::VersionMatches(fw_20_1, r.min_fw, r.max_fw)) { ++usb_matches_20; }
     }
-    /* Expect: 15.0.0+ force_dp_mode_c = 1 */
-    Check(usb_matches_20 == 1, "HOS 20.1.0 should match exactly 1 usb rule (15.0.0+ force_dp_mode_c)");
+    /* Expect: force_dp_mode_c + bypass_dock_vid + bypass_dp_pin_d_req + bypass_dock_vdm_query = 4 */
+    Check(usb_matches_20 == 4, "HOS 20.1.0 should match exactly 4 usb rules");
+
+    /* 2b. Verify Phase 2 usb bypass rules (bypass_dock_vid, bypass_dp_pin_d_req, bypass_dock_vdm_query) */
+    {
+        /* bypass_dock_vid: MOV X0, X19 | BL +0x584 | CBZ W0, +0x48 | MOV W20, W0 -> B +0x48 (12 00 00 14) */
+        const uint8_t sample[] = {
+            0xE0, 0x03, 0x13, 0xAA,
+            0x61, 0x01, 0x00, 0x94,
+            0x40, 0x02, 0x00, 0x34,
+            0xF4, 0x03, 0x00, 0x2A
+        };
+        size_t off = 0;
+        dp::PatchData pd{ "0x00" };
+        const auto res = dp::MatchRuleInBuffer(dp::kUsbRules[3], sample, sizeof(sample), &off, &pd);
+        Check(res == dp::PatchResult::PatchedBySft, "bypass_dock_vid should match CBZ W0, +0x48");
+        Check(off == 8, "bypass_dock_vid patch offset should be 8");
+        Check(pd.size == 4 && pd.data[0] == 0x12 && pd.data[1] == 0x00 && pd.data[2] == 0x00 && pd.data[3] == 0x14,
+              "bypass_dock_vid replacement should be B +0x48 (12 00 00 14)");
+    }
+    {
+        /* bypass_dp_pin_d_req: LDR W8, [X29, #0x18] | TBNZ W8, #19, +0x1C | MOV W0, #0x2086 -> B +0x1C (07 00 00 14) */
+        const uint8_t sample[] = {
+            0xA8, 0x1B, 0x40, 0xB9,
+            0xE8, 0x00, 0x98, 0x37,
+            0xC0, 0x10, 0x84, 0x52
+        };
+        size_t off = 0;
+        dp::PatchData pd{ "0x00" };
+        const auto res = dp::MatchRuleInBuffer(dp::kUsbRules[4], sample, sizeof(sample), &off, &pd);
+        Check(res == dp::PatchResult::PatchedBySft, "bypass_dp_pin_d_req should match TBNZ W8, #19");
+        Check(off == 4, "bypass_dp_pin_d_req patch offset should be 4");
+        Check(pd.size == 4 && pd.data[0] == 0x07 && pd.data[1] == 0x00 && pd.data[2] == 0x00 && pd.data[3] == 0x14,
+              "bypass_dp_pin_d_req replacement should be B +0x1C (07 00 00 14)");
+    }
+    {
+        /* bypass_dock_vdm_query: MOV W8, #1 | STRB W8, [X19, #0xf5] | MOV X0, X19 | BL 0x52980 | TBZ W0, #0, +0x1c -> MOV W0, #1 */
+        const uint8_t sample[] = {
+            0x28, 0x00, 0x80, 0x52,
+            0x68, 0xD6, 0x03, 0x39,
+            0xE0, 0x03, 0x13, 0xAA,
+            0x44, 0x02, 0x00, 0x94,
+            0xE0, 0x00, 0x00, 0x36
+        };
+        size_t off = 0;
+        dp::PatchData pd{ "0x00" };
+        const auto res = dp::MatchRuleInBuffer(dp::kUsbRules[5], sample, sizeof(sample), &off, &pd);
+        Check(res == dp::PatchResult::PatchedBySft, "bypass_dock_vdm_query should match BL instruction");
+        Check(off == 12, "bypass_dock_vdm_query patch offset should be 12");
+        Check(pd.size == 4 && pd.data[0] == 0x20 && pd.data[1] == 0x00 && pd.data[2] == 0x80 && pd.data[3] == 0x52,
+              "bypass_dock_vdm_query replacement should be MOV W0, #1 (20 00 80 52)");
+    }
 
     /* 2. Verify usb (0100000000000006) force_dp_mode_c: RET; MOV W20, #0x806 -> MOV W20, #0x406 */
     {

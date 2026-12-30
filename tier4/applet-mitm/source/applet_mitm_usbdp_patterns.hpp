@@ -105,6 +105,8 @@ namespace ams::mitm::applet::usbdp {
     constexpr bool MovzCond(uint32_t inst) { return (inst >> 24) == 0x52u; }
     constexpr bool StrbCond(uint32_t inst) { return (inst >> 24) == 0x39u; }
     constexpr bool CbzCond(uint32_t inst)  { return (inst >> 24) == 0x34u; }
+    constexpr bool TbnzCond(uint32_t inst) { return (inst >> 24) == 0x37u; }
+    constexpr bool BlCond(uint32_t inst)   { return (inst >> 26) == 0x25u; } /* 0x94..0x97 = BL */
     constexpr bool BicW8W8WmLsr2Cond(uint32_t inst) { return (inst & 0xFFE0FFFFu) == 0x0A600908u; }
 
     constexpr PatchData Nop1Data{ "0x1F2003D5" };
@@ -113,6 +115,9 @@ namespace ams::mitm::applet::usbdp {
     constexpr PatchData MovW9_0x406Data{ "0xC9808052" };
     constexpr PatchData MovW20_0x406Data{ "0xD4808052" };
     constexpr PatchData MovW8_2Data{ "0x48008052" };
+    constexpr PatchData B_Plus0x48Data{ "0x12000014" };  /* B +0x48 (cbz w0, 0x52008 -> b 0x52008) */
+    constexpr PatchData B_Plus0x1CData{ "0x07000014" };  /* B +0x1C (tbnz w8, #19, 0x528a0 -> b 0x528a0) */
+    constexpr PatchData MovW0_1Data{ "0x20008052" };     /* MOV W0, #1 (skip Nintendo dock VDM query) */
 
     constexpr PatchData Nop1Patch(uint32_t)        { return Nop1Data; }
     constexpr PatchData Nop5Patch(uint32_t)        { return Nop5Data; }
@@ -120,6 +125,9 @@ namespace ams::mitm::applet::usbdp {
     constexpr PatchData MovW9_0x406Patch(uint32_t) { return MovW9_0x406Data; }
     constexpr PatchData MovW20_0x406Patch(uint32_t){ return MovW20_0x406Data; }
     constexpr PatchData MovW8_2Patch(uint32_t)     { return MovW8_2Data; }
+    constexpr PatchData B_Plus0x48Patch(uint32_t)  { return B_Plus0x48Data; }
+    constexpr PatchData B_Plus0x1CPatch(uint32_t)  { return B_Plus0x1CData; }
+    constexpr PatchData MovW0_1Patch(uint32_t)     { return MovW0_1Data; }
 
     constexpr bool Nop1Applied(const uint8_t *d, uint32_t i)         { return Nop1Patch(i).Cmp(d); }
     constexpr bool Nop5Applied(const uint8_t *d, uint32_t i)         { return Nop5Patch(i).Cmp(d); }
@@ -127,6 +135,9 @@ namespace ams::mitm::applet::usbdp {
     constexpr bool MovW9_0x406Applied(const uint8_t *d, uint32_t i)  { return MovW9_0x406Patch(i).Cmp(d); }
     constexpr bool MovW20_0x406Applied(const uint8_t *d, uint32_t i) { return MovW20_0x406Patch(i).Cmp(d); }
     constexpr bool MovW8_2Applied(const uint8_t *d, uint32_t i)      { return MovW8_2Patch(i).Cmp(d); }
+    constexpr bool B_Plus0x48Applied(const uint8_t *d, uint32_t i)   { return B_Plus0x48Patch(i).Cmp(d); }
+    constexpr bool B_Plus0x1CApplied(const uint8_t *d, uint32_t i)   { return B_Plus0x1CPatch(i).Cmp(d); }
+    constexpr bool MovW0_1Applied(const uint8_t *d, uint32_t i)      { return MovW0_1Patch(i).Cmp(d); }
 
     constexpr uint64_t TidNvServices = 0x0100000000000019ull;
     constexpr uint64_t TidUsb        = 0x0100000000000006ull;
@@ -156,7 +167,11 @@ namespace ams::mitm::applet::usbdp {
           BicW8W8WmLsr2Cond, MovW8_2Patch, MovW8_2Applied, MakeHosVersion(15,0,0), FwVerAny },
     };
 
-    /* usb (0100000000000006): force DP Alt Mode Pin Assignment C (0x406, 4 DP lanes) */
+    /* usb (0100000000000006):
+     * - force_dp_mode_c: force DP Alt Mode Pin Assignment C (0x406, 4 DP lanes)
+     * - bypass_dock_vid: skip VID 0x057E / PID 0x2003 failure so standard VESA DP monitors enter DP Alt Mode
+     * - bypass_dp_pin_d_req: accept Pin Assignment C-only monitors (bit 18) even when Pin D (bit 19) is 0
+     * - bypass_dock_vdm_query: skip post-DP Nintendo Dock VDM queries (DeviceState/PdcHFwVer/McuFwVer) */
     constexpr PatchRule kUsbRules[] = {
         { "15.0.0+ force_dp_mode_c", PatchToggle::ForceDpModeC,
           "0xC0035FD6D4008152", 4, 0,
@@ -167,6 +182,15 @@ namespace ams::mitm::applet::usbdp {
         { "11.0.0-11.0.1 force_dp_mode_c", PatchToggle::ForceDpModeC,
           "0x1F010E72C8808052C9008152", 8, 0,
           MovzCond, MovW9_0x406Patch, MovW9_0x406Applied, MakeHosVersion(11,0,0), MakeHosVersion(11,0,1) },
+        { "15.0.0+ bypass_dock_vid", PatchToggle::ForceDpModeC,
+          "0xE00313AA....40020034F403002A", 8, 0,
+          CbzCond, B_Plus0x48Patch, B_Plus0x48Applied, MakeHosVersion(15,0,0), FwVerAny },
+        { "15.0.0+ bypass_dp_pin_d_req", PatchToggle::ForceDpModeC,
+          "0xA81B40B9E8009837C0108452", 4, 0,
+          TbnzCond, B_Plus0x1CPatch, B_Plus0x1CApplied, MakeHosVersion(15,0,0), FwVerAny },
+        { "15.0.0+ bypass_dock_vdm_query", PatchToggle::ForceDpModeC,
+          "0x2800805268D60339E00313AA....E0000036", 12, 0,
+          BlCond, MovW0_1Patch, MovW0_1Applied, MakeHosVersion(15,0,0), FwVerAny },
     };
 
     inline bool VersionMatches(uint32_t fw, uint32_t min_fw, uint32_t max_fw) {
