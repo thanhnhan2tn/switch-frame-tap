@@ -1,0 +1,71 @@
+name: Build Switch Package (NSP / NRO / OVL)
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-switch:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+    steps:
+      - name: Checkout switch-frame-tap
+        uses: actions/checkout@v4
+
+      - name: Install build helpers (python3, rsync, zip, git)
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq python3 rsync zip git
+
+      - name: Clone libnx, libtesla & Atmosphere (for libstratosphere)
+        run: |
+          mkdir -p ref
+          git clone --depth 1 https://github.com/switchbrew/libnx.git ref/libnx
+          make -C ref/libnx -j$(nproc) install
+          git clone --depth 1 https://github.com/WerWolv/libtesla.git ref/libtesla
+          git clone --depth 1 https://github.com/Atmosphere-NX/Atmosphere.git ref/Atmosphere
+
+      - name: Build overlay (.ovl), manager (.nro), and donor (.nsp)
+        run: |
+          make -C overlay -j$(nproc)
+          make -C manager -j$(nproc)
+          make -C tier4/donor -j$(nproc)
+
+      - name: Patch libstratosphere & build sysmodule (applet-mitm.nsp)
+        run: |
+          python3 tier4/applet-mitm/patch_libstrat.py ref/Atmosphere
+          mkdir -p ref/Atmosphere/stratosphere/applet-mitm
+          rsync -rlpgoD --checksum --delete \
+            --exclude build.sh --exclude '*.nsp' --exclude patch_libstrat.py --exclude out/ --exclude build/ --exclude test/ \
+            tier4/applet-mitm/ ref/Atmosphere/stratosphere/applet-mitm/
+          make -C ref/Atmosphere/stratosphere/applet-mitm -j$(nproc) nx_release ATMOSPHERE_LTO=0 || make -C ref/Atmosphere/stratosphere/applet-mitm nx_release ATMOSPHERE_LTO=0
+          NSP="$(find ref/Atmosphere/stratosphere/applet-mitm/out -name '*.nsp' | head -1)"
+          cp "$NSP" tier4/applet-mitm/applet-mitm.nsp
+
+      - name: Package SD card ZIP
+        run: |
+          mkdir -p dist/atmosphere/contents/0100000000000C20 \
+                   dist/atmosphere/contents/0100000000000C21/flags \
+                   dist/switch/switch-frame-tap \
+                   dist/switch/.overlays
+          cp tier4/applet-mitm/applet-mitm.nsp dist/atmosphere/contents/0100000000000C20/exefs.nsp
+          cp tier4/donor/sft-donor.nsp dist/atmosphere/contents/0100000000000C21/exefs.nsp
+          touch dist/atmosphere/contents/0100000000000C21/flags/boot2.flag
+          cp manager/switch-frame-tap.nro dist/switch/switch-frame-tap/switch-frame-tap.nro
+          cp overlay/switch-frame-tap.ovl dist/switch/.overlays/switch-frame-tap.ovl
+          (cd dist && zip -r ../switch-frame-tap-dp-monitor-switch.zip .)
+          ls -lh switch-frame-tap-dp-monitor-switch.zip
+
+      - name: Upload Switch SD package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: switch-frame-tap-dp-monitor-switch
+          path: |
+            switch-frame-tap-dp-monitor-switch.zip
+            tier4/applet-mitm/applet-mitm.nsp
+            tier4/donor/sft-donor.nsp
+            manager/switch-frame-tap.nro
+            overlay/switch-frame-tap.ovl

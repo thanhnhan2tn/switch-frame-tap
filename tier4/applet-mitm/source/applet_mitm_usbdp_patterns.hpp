@@ -1,0 +1,214 @@
+/*
+ * Direct USB-C DisplayPort Alt Mode patch tables & ARM64 pattern matcher.
+ *
+ * Pure C++20 header (no libstratosphere / libnx dependency) so host unit tests
+ * in tier4/applet-mitm/test/usbdp_test.cpp verify every byte pattern, opcode
+ * predicate and replacement directly on the host machine.
+ *
+ * Patch patterns for nvservices (0100000000000019) and usb (0100000000000006)
+ * are adapted from masagrator/sys-dock (MIT/GPL-compatible open reference).
+ */
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace ams::mitm::applet::usbdp {
+
+    constexpr uint32_t FwVerAny  = 0u;
+    constexpr uint16_t RegexSkip = 0x100u;
+
+    constexpr uint32_t MakeHosVersion(uint32_t major, uint32_t minor, uint32_t micro) {
+        return (major << 16) | (minor << 8) | micro;
+    }
+
+    template<typename T>
+    constexpr void Str2Hex(const char *s, T *data, uint8_t &size) {
+        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+            s += 2;
+        }
+        constexpr auto Nibble = [](char c) -> uint8_t {
+            if (c >= 'A' && c <= 'F') { return static_cast<uint8_t>(c - 'A' + 10); }
+            if (c >= 'a' && c <= 'f') { return static_cast<uint8_t>(c - 'a' + 10); }
+            return static_cast<uint8_t>(c - '0');
+        };
+        while (*s != '\0') {
+            if constexpr (sizeof(T) == sizeof(uint16_t)) {
+                if (*s == '.') {
+                    data[size++] = RegexSkip;
+                    ++s;
+                    continue;
+                }
+            }
+            uint8_t hi = Nibble(*s++);
+            uint8_t lo = Nibble(*s++);
+            data[size++] = static_cast<T>((hi << 4) | lo);
+        }
+    }
+
+    struct PatternData {
+        constexpr PatternData(const char *s) { Str2Hex(s, data, size); }
+        uint16_t data[60]{};
+        uint8_t  size{};
+    };
+
+    struct PatchData {
+        constexpr PatchData(const char *s) { Str2Hex(s, data, size); }
+        inline bool Cmp(const void *buf) const {
+            return std::memcmp(data, buf, size) == 0;
+        }
+        uint8_t data[24]{};
+        uint8_t size{};
+    };
+
+    enum class PatchResult : uint8_t {
+        NotFound,
+        Skipped,
+        Disabled,
+        PatchedAlready,
+        PatchedBySft,
+        FailedWrite,
+    };
+
+    inline const char *PatchResultStr(PatchResult r) {
+        switch (r) {
+            case PatchResult::NotFound:       return "Unpatched (not found)";
+            case PatchResult::Skipped:        return "Skipped (fw version)";
+            case PatchResult::Disabled:       return "Disabled";
+            case PatchResult::PatchedAlready: return "Patched (already)";
+            case PatchResult::PatchedBySft:   return "Patched (switch-frame-tap)";
+            case PatchResult::FailedWrite:    return "Failed (write error)";
+        }
+        return "Unknown";
+    }
+
+    enum class PatchToggle : uint8_t {
+        NoLaneDowngrade,
+        NoBwDowngrade,
+        ForceDpModeC,
+        ForceFullRenderPass,
+    };
+
+    struct PatchRule {
+        const char *name;
+        PatchToggle toggle;
+        PatternData pattern;
+        int32_t     inst_offset;
+        int32_t     patch_offset;
+        bool (*cond)(uint32_t inst);
+        PatchData (*patch)(uint32_t inst);
+        bool (*applied)(const uint8_t *data, uint32_t inst);
+        uint32_t min_fw;
+        uint32_t max_fw;
+    };
+
+    constexpr bool MovzCond(uint32_t inst) { return (inst >> 24) == 0x52u; }
+    constexpr bool StrbCond(uint32_t inst) { return (inst >> 24) == 0x39u; }
+    constexpr bool CbzCond(uint32_t inst)  { return (inst >> 24) == 0x34u; }
+    constexpr bool BicW8W8WmLsr2Cond(uint32_t inst) { return (inst & 0xFFE0FFFFu) == 0x0A600908u; }
+
+    constexpr PatchData Nop1Data{ "0x1F2003D5" };
+    constexpr PatchData Nop5Data{ "0x1F2003D51F2003D51F2003D51F2003D51F2003D5" };
+    constexpr PatchData Nop6Data{ "0x1F2003D51F2003D51F2003D51F2003D51F2003D51F2003D5" };
+    constexpr PatchData MovW9_0x406Data{ "0xC9808052" };
+    constexpr PatchData MovW20_0x406Data{ "0xD4808052" };
+    constexpr PatchData MovW8_2Data{ "0x48008052" };
+
+    constexpr PatchData Nop1Patch(uint32_t)        { return Nop1Data; }
+    constexpr PatchData Nop5Patch(uint32_t)        { return Nop5Data; }
+    constexpr PatchData Nop6Patch(uint32_t)        { return Nop6Data; }
+    constexpr PatchData MovW9_0x406Patch(uint32_t) { return MovW9_0x406Data; }
+    constexpr PatchData MovW20_0x406Patch(uint32_t){ return MovW20_0x406Data; }
+    constexpr PatchData MovW8_2Patch(uint32_t)     { return MovW8_2Data; }
+
+    constexpr bool Nop1Applied(const uint8_t *d, uint32_t i)         { return Nop1Patch(i).Cmp(d); }
+    constexpr bool Nop5Applied(const uint8_t *d, uint32_t i)         { return Nop5Patch(i).Cmp(d); }
+    constexpr bool Nop6Applied(const uint8_t *d, uint32_t i)         { return Nop6Patch(i).Cmp(d); }
+    constexpr bool MovW9_0x406Applied(const uint8_t *d, uint32_t i)  { return MovW9_0x406Patch(i).Cmp(d); }
+    constexpr bool MovW20_0x406Applied(const uint8_t *d, uint32_t i) { return MovW20_0x406Patch(i).Cmp(d); }
+    constexpr bool MovW8_2Applied(const uint8_t *d, uint32_t i)      { return MovW8_2Patch(i).Cmp(d); }
+
+    constexpr uint64_t TidNvServices = 0x0100000000000019ull;
+    constexpr uint64_t TidUsb        = 0x0100000000000006ull;
+
+    /* nvservices (0100000000000019): unlock OLED DP bandwidth & lane count */
+    constexpr PatchRule kNvServicesRules[] = {
+        { "21.0.0+ no_lane_downgrade", PatchToggle::NoLaneDowngrade,
+          "0x...34.059152.00a072...6b...54.ee0c39", 0, 0,
+          CbzCond, Nop5Patch, Nop5Applied, MakeHosVersion(21,0,0), FwVerAny },
+        { "17.0.0-17.0.1 no_lane_downgrade", PatchToggle::NoLaneDowngrade,
+          "0x...34.....059152.00a072...6b...54.ee0c39", 0, 0,
+          CbzCond, Nop6Patch, Nop6Applied, MakeHosVersion(17,0,0), MakeHosVersion(17,0,1) },
+        { "11.0.0-16.1.0 no_lane_downgrade", PatchToggle::NoLaneDowngrade,
+          "0x.059152.00a072...6b...54.008052.ee0c39", 16, 0,
+          MovzCond, Nop1Patch, Nop1Applied, MakeHosVersion(11,0,0), MakeHosVersion(16,1,0) },
+        { "18.0.0-20.5.0 no_lane_downgrade", PatchToggle::NoLaneDowngrade,
+          "0x.059152.00a072...6b...54.008052.ee0c39", 16, 0,
+          MovzCond, Nop1Patch, Nop1Applied, MakeHosVersion(18,0,0), MakeHosVersion(20,5,0) },
+        { "11.0.0+ no_bw_downgrade", PatchToggle::NoBwDowngrade,
+          "0x.....018052.e60c39..0c91..0c91", 8, 0,
+          StrbCond, Nop1Patch, Nop1Applied, MakeHosVersion(11,0,0), FwVerAny },
+        { "11.0.0-14.1.2 force_full_render_pass", PatchToggle::ForceFullRenderPass,
+          "0x280080520809.0A", 4, 0,
+          BicW8W8WmLsr2Cond, MovW8_2Patch, MovW8_2Applied, MakeHosVersion(11,0,0), MakeHosVersion(14,1,2) },
+        { "15.0.0+ force_full_render_pass", PatchToggle::ForceFullRenderPass,
+          "0x0809.0AE003.AA", 0, 0,
+          BicW8W8WmLsr2Cond, MovW8_2Patch, MovW8_2Applied, MakeHosVersion(15,0,0), FwVerAny },
+    };
+
+    /* usb (0100000000000006): force DP Alt Mode Pin Assignment C (0x406, 4 DP lanes) */
+    constexpr PatchRule kUsbRules[] = {
+        { "15.0.0+ force_dp_mode_c", PatchToggle::ForceDpModeC,
+          "0xC0035FD6D4008152", 4, 0,
+          MovzCond, MovW20_0x406Patch, MovW20_0x406Applied, MakeHosVersion(15,0,0), FwVerAny },
+        { "12.0.0-14.1.2 force_dp_mode_c", PatchToggle::ForceDpModeC,
+          "0xC0108452....D4008152", 8, 0,
+          MovzCond, MovW20_0x406Patch, MovW20_0x406Applied, MakeHosVersion(12,0,0), MakeHosVersion(14,1,2) },
+        { "11.0.0-11.0.1 force_dp_mode_c", PatchToggle::ForceDpModeC,
+          "0x1F010E72C8808052C9008152", 8, 0,
+          MovzCond, MovW9_0x406Patch, MovW9_0x406Applied, MakeHosVersion(11,0,0), MakeHosVersion(11,0,1) },
+    };
+
+    inline bool VersionMatches(uint32_t fw, uint32_t min_fw, uint32_t max_fw) {
+        if (min_fw != FwVerAny && fw < min_fw) { return false; }
+        if (max_fw != FwVerAny && fw > max_fw) { return false; }
+        return true;
+    }
+
+    /* Scans `data[0..data_size)` for `rule.pattern`. If matched, writes the
+     * offset within `data` where `rule.patch` should be written (and returns
+     * PatchResult::PatchedBySft) or PatchResult::PatchedAlready. */
+    inline PatchResult MatchRuleInBuffer(const PatchRule &rule, const uint8_t *data, size_t data_size,
+                                         size_t *out_patch_offset, PatchData *out_patch_bytes) {
+        if (data_size < rule.pattern.size) { return PatchResult::NotFound; }
+        for (size_t i = 0; i + rule.pattern.size <= data_size; ++i) {
+            size_t c = 0;
+            while (c < rule.pattern.size) {
+                if (rule.pattern.data[c] != RegexSkip && rule.pattern.data[c] != data[i + c]) {
+                    break;
+                }
+                ++c;
+            }
+            if (c != rule.pattern.size) { continue; }
+            const int64_t inst_pos = static_cast<int64_t>(i) + rule.inst_offset;
+            if (inst_pos < 0 || static_cast<size_t>(inst_pos) + 4 > data_size) { continue; }
+            uint32_t inst = 0;
+            std::memcpy(&inst, data + inst_pos, sizeof(inst));
+            const int64_t patch_pos = inst_pos + rule.patch_offset;
+            if (rule.cond(inst)) {
+                const PatchData pd = rule.patch(inst);
+                if (patch_pos < 0 || static_cast<size_t>(patch_pos) + pd.size > data_size) { continue; }
+                if (out_patch_offset != nullptr) { *out_patch_offset = static_cast<size_t>(patch_pos); }
+                if (out_patch_bytes  != nullptr) { *out_patch_bytes  = pd; }
+                return PatchResult::PatchedBySft;
+            }
+            const PatchData pd = rule.patch(inst);
+            if (patch_pos >= 0 && static_cast<size_t>(patch_pos) + pd.size <= data_size &&
+                rule.applied(data + patch_pos, inst)) {
+                return PatchResult::PatchedAlready;
+            }
+        }
+        return PatchResult::NotFound;
+    }
+
+}

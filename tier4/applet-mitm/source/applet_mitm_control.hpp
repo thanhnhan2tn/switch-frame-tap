@@ -52,6 +52,7 @@ namespace ams::mitm::applet {
     static_assert(sizeof(StreamStatus) == 64);
 
     static constexpr u32 kReserved3NeedHeadroom = 64u;
+    static constexpr u32 kReserved3DpMonitor    = 128u;
 
     /* read the persisted switch; called once at boot, before live mode can start */
     void LoadStreamEnabled();

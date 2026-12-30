@@ -37,6 +37,7 @@
 #include "applet_mitm_overlay.hpp"
 #include "applet_mitm_featmem.hpp"
 #include "applet_mitm_vpad.hpp"
+#include "applet_mitm_usbdp.hpp"
 
 /* Force libnx's nv layer to use "nvdrv:s" instead of picking a service via
  * appletGetAppletType() - that call is meaningless here and is what made a
@@ -1212,6 +1213,17 @@ namespace ams {
             }
         }
         SyncSoundPatches();
+
+        {
+            mitm::applet::usbdp::Config dp_cfg{};
+            dp_cfg.dp_monitor             = ArmFileContains("dpmon");
+            dp_cfg.force_dp_mode_c        = !ArmFileContains("nodpmodc");
+            dp_cfg.no_bw_downgrade        = !ArmFileContains("nodpnobw");
+            dp_cfg.no_lane_downgrade      = !ArmFileContains("nodpnolane");
+            dp_cfg.force_full_render_pass = ArmFileContains("dpfullrp");
+            dp_cfg.diag_dump              = ArmFileContains("dpdump");
+            mitm::applet::usbdp::RunAtBoot(dp_cfg);
+        }
 
         mitm::applet::g_vic_armed   = ArmFileContains("vic");
         mitm::applet::g_vic_execute = ArmFileContains("exec");

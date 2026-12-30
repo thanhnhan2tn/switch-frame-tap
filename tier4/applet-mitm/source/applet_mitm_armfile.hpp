@@ -164,7 +164,7 @@ namespace ams::mitm::applet::armfile {
     inline size_t BuildReleaseArm(const char *ini, size_t n, char *out, size_t cap) {
         unsigned qp = 20, gop = 60, wait = 20, u = 0;
         unsigned shotkey = 0;
-        bool cap720 = false, anyfw = false, shot = false, audio = true, uvc = false, uvcraw = false, nvab = false, net = false, nohb = false, nodethome = false, shotalbum = false, screenoff = false, earlyoff = false, earlyab = false, midoff = false, midon = false, midab = false, homemenu = false, overlays = false, hbdocked = false, vinput = false, scale1080 = false, memboost = false, anycore = false;
+        bool cap720 = false, anyfw = false, shot = false, audio = true, uvc = false, uvcraw = false, nvab = false, net = false, dpmon = false, dpmodc = true, dpnobw = true, dpnolane = true, dpfullrp = false, dpdump = false, nohb = false, nodethome = false, shotalbum = false, screenoff = false, earlyoff = false, earlyab = false, midoff = false, midon = false, midab = false, homemenu = false, overlays = false, hbdocked = false, vinput = false, scale1080 = false, memboost = false, anycore = false;
         char v[32];
         if (IniValue(ini, n, "quality", v, sizeof(v))) {
             if (std::strcmp(v, "medium") == 0) { qp = 24; }
@@ -211,11 +211,17 @@ namespace ams::mitm::applet::armfile {
             else if (std::strcmp(v, "1") == 0) { midon = true; }
             else if (std::strcmp(v, "ab") == 0) { midab = true; }
         }
+        if (IniValue(ini, n, "dp_force_mode_c", v, sizeof(v)) && std::strcmp(v, "0") == 0) { dpmodc = false; }
+        if (IniValue(ini, n, "dp_no_bw_downgrade", v, sizeof(v)) && std::strcmp(v, "0") == 0) { dpnobw = false; }
+        if (IniValue(ini, n, "dp_no_lane_downgrade", v, sizeof(v)) && std::strcmp(v, "0") == 0) { dpnolane = false; }
+        if (IniValue(ini, n, "dp_force_full_render_pass", v, sizeof(v)) && std::strcmp(v, "1") == 0) { dpfullrp = true; }
+        if (IniValue(ini, n, "dp_diag_dump", v, sizeof(v)) && std::strcmp(v, "1") == 0) { dpdump = true; }
         if (IniValue(ini, n, "connection", v, sizeof(v))) {
-            if (std::strcmp(v, "network") == 0) { net = true; uvc = uvcraw = false; }
-            else if (std::strcmp(v, "webcam") == 0) { uvc = true; uvcraw = false; net = false; }
-            else if (std::strcmp(v, "webcam-any") == 0) { uvc = true; uvcraw = true; net = false; }
-            else if (std::strcmp(v, "usb") == 0) { uvc = uvcraw = false; net = false; }
+            if (std::strcmp(v, "network") == 0) { net = true; uvc = uvcraw = false; dpmon = false; }
+            else if (std::strcmp(v, "webcam") == 0) { uvc = true; uvcraw = false; net = false; dpmon = false; }
+            else if (std::strcmp(v, "webcam-any") == 0) { uvc = true; uvcraw = true; net = false; dpmon = false; }
+            else if (std::strcmp(v, "dp-monitor") == 0) { dpmon = true; net = false; uvc = uvcraw = false; }
+            else if (std::strcmp(v, "usb") == 0) { uvc = uvcraw = false; net = false; dpmon = false; }
         }
         char shotbuf[72] = "";
         if (shot) {
@@ -230,13 +236,23 @@ namespace ams::mitm::applet::armfile {
         if (IniValue(ini, n, "stream_volume", v, sizeof(v))) { volume = sft::volume::Parse(v); }
         char volbuf[24] = "";
         if (volume != 100) { std::snprintf(volbuf, sizeof(volbuf), " streamvol=%u", volume); }
-        /* one transport: "usb" (the viewer or, with uvc, the webcam) or "net" */
-        const int w = std::snprintf(out, cap, "vic exec dbg %s live nvqp=%u nvgop=%u wait=%u%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
-                                    net ? "net" : "usb", qp, gop, wait, cap720 ? " cap720" : "", anyfw ? " anyfw" : "", shotbuf, audio ? " audio" : "",
+        /* one transport: "usb" (the viewer or, with uvc, the webcam), "net", or "dpmon" (leaves usb:ds untouched for direct USB-C DP) */
+        const char *transport = dpmon ? "dpmon" : (net ? "net" : "usb");
+        char dpbuf[64] = "";
+        if (dpmon || dpdump) {
+            std::snprintf(dpbuf, sizeof(dpbuf), "%s%s%s%s%s",
+                          (dpmon && !dpmodc) ? " nodpmodc" : "",
+                          (dpmon && !dpnobw) ? " nodpnobw" : "",
+                          (dpmon && !dpnolane) ? " nodpnolane" : "",
+                          (dpmon && dpfullrp) ? " dpfullrp" : "",
+                          dpdump ? " dpdump" : "");
+        }
+        const int w = std::snprintf(out, cap, "vic exec dbg %s live nvqp=%u nvgop=%u wait=%u%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
+                                    transport, qp, gop, wait, cap720 ? " cap720" : "", anyfw ? " anyfw" : "", shotbuf, audio ? " audio" : "",
                                     uvc ? " uvc" : "", uvcraw ? " uvcraw" : "", nvab ? " nvab" : "", nohb ? " nohb" : "",
                                     nodethome ? " nodethome" : "", screenoff ? " screenoff" : "",
                                     earlyoff ? " earlyoff" : "", earlyab ? " earlyab" : "", midoff ? " midoff" : midon ? " midon" : midab ? " midab" : "", homemenu ? " homemenu" : "", overlays ? " overlays" : "",
-                                    hbdocked ? " hbdocked" : "", vinput ? " vinput" : "", scale1080 ? " scale1080" : "", memboost ? " memboost" : "", anycore ? " anycore" : "", usbgopbuf, volbuf);
+                                    hbdocked ? " hbdocked" : "", vinput ? " vinput" : "", scale1080 ? " scale1080" : "", memboost ? " memboost" : "", anycore ? " anycore" : "", usbgopbuf, volbuf, dpbuf);
         return (w < 0 || static_cast<size_t>(w) >= cap) ? 0 : static_cast<size_t>(w);
     }
 

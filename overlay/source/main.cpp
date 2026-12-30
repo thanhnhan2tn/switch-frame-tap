@@ -386,6 +386,32 @@ namespace {
                     r->drawString("Next app: R over a game, or a forwarder", false, x + 15, y + 22, 16, r->a(tsl::style::color::ColorDescription));
                 }), 36);
 
+                list->addItem(new tsl::elm::CategoryHeader("USB-C Monitor (Direct DP)"));
+                {
+                    std::string v;
+                    bool dp_on = false, mode_c = true, dump_on = false;
+                    tsl::hlp::doWithSDCardHandle([&] {
+                        dp_on   = sftini::Get("connection", &v) && v == "dp-monitor";
+                        mode_c  = !(sftini::Get("dp_force_mode_c", &v) && v == "0");
+                        dump_on = sftini::Get("dp_diag_dump", &v) && v == "1";
+                    });
+                    auto *dp = new tsl::elm::ToggleListItem("Direct USB-C DP (reboot)", dp_on);
+                    dp->setStateChangedListener([](bool on) {
+                        tsl::hlp::doWithSDCardHandle([&] { sftini::Set("connection", on ? "dp-monitor" : "usb"); });
+                    });
+                    list->addItem(dp);
+                    auto *mc = new tsl::elm::ToggleListItem("Force DP Pin C (4-lane)", mode_c);
+                    mc->setStateChangedListener([](bool on) {
+                        tsl::hlp::doWithSDCardHandle([&] { sftini::Set("dp_force_mode_c", on ? "1" : "0"); });
+                    });
+                    list->addItem(mc);
+                    auto *dm = new tsl::elm::ToggleListItem("Dump USB diag once", dump_on);
+                    dm->setStateChangedListener([](bool on) {
+                        tsl::hlp::doWithSDCardHandle([&] { sftini::Set("dp_diag_dump", on ? "1" : "0"); });
+                    });
+                    list->addItem(dm);
+                }
+
                 frame->setContent(list);
                 this->Refresh();
                 return frame;

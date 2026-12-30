@@ -1,0 +1,246 @@
+#include "applet_mitm_usbdp.hpp"
+#include "applet_mitm_usbdp_patterns.hpp"
+#include "applet_mitm_log.hpp"
+#include <stratosphere.hpp>
+#include <switch.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+namespace ams::mitm::applet::usbdp {
+
+    constinit bool g_dp_monitor_armed = false;
+
+    namespace {
+
+        constexpr size_t ReadChunkSize = 0x1000;
+        constexpr size_t OverlapSize   = 0x4F;
+        alignas(0x10) constinit uint8_t g_scan_buf[ReadChunkSize + OverlapSize] = {};
+
+        constexpr const char *DiagLogPath  = "sdmc:/config/switch-frame-tap/usbdp-diag.log";
+        constexpr const char *UsbDumpPath  = "sdmc:/config/switch-frame-tap/usb-code.bin";
+
+        bool RuleEnabled(PatchToggle t, const Config &cfg) {
+            switch (t) {
+                case PatchToggle::NoLaneDowngrade:     return cfg.no_lane_downgrade;
+                case PatchToggle::NoBwDowngrade:       return cfg.no_bw_downgrade;
+                case PatchToggle::ForceDpModeC:        return cfg.force_dp_mode_c;
+                case PatchToggle::ForceFullRenderPass: return cfg.force_full_render_pass;
+            }
+            return false;
+        }
+
+        template<size_t N>
+        bool ApplyRulesToProcess(uint64_t tid, const char *proc_name, uint32_t fw_ver,
+                                 const Config &cfg, const PatchRule (&rules)[N],
+                                 PatchResult (&results)[N], bool dump_code,
+                                 uint64_t *out_code_base, uint64_t *out_code_size) {
+            for (size_t r = 0; r < N; ++r) {
+                if (!RuleEnabled(rules[r].toggle, cfg)) {
+                    results[r] = PatchResult::Disabled;
+                } else if (!VersionMatches(fw_ver, rules[r].min_fw, rules[r].max_fw)) {
+                    results[r] = PatchResult::Skipped;
+                } else {
+                    results[r] = PatchResult::NotFound;
+                }
+            }
+
+            u64 pids[0x60]{};
+            s32 count = 0;
+            if (R_FAILED(::svcGetProcessList(&count, pids, 0x60))) {
+                LogLine("usbdp: svcGetProcessList failed");
+                return false;
+            }
+
+            for (s32 i = 0; i < count; ++i) {
+                Handle dbg = INVALID_HANDLE;
+                DebugEventInfo ev{};
+                if (R_FAILED(::svcDebugActiveProcess(&dbg, pids[i]))) { continue; }
+                if (R_FAILED(::svcGetDebugEvent(&ev, dbg)) || ev.info.create_process.program_id != tid) {
+                    ::svcCloseHandle(dbg);
+                    continue;
+                }
+
+                FILE *dump_fp = nullptr;
+                if (dump_code) {
+                    static_cast<void>(fs::CreateDirectory("sdmc:/config"));
+                    static_cast<void>(fs::CreateDirectory("sdmc:/config/switch-frame-tap"));
+                    dump_fp = std::fopen(UsbDumpPath, "wb");
+                }
+
+                MemoryInfo mi{};
+                u32 pi = 0;
+                u64 addr = 0;
+                uint64_t dumped_total = 0;
+
+                for (;;) {
+                    if (R_FAILED(::svcQueryDebugProcessMemory(&mi, &pi, dbg, addr))) { break; }
+                    addr = mi.addr + mi.size;
+                    if (addr == 0) { break; }
+
+                    const bool is_code_rx = (mi.size != 0) &&
+                                            ((mi.perm & Perm_Rx) == Perm_Rx) &&
+                                            ((mi.type & 0xFF) == MemType_CodeStatic);
+                    if (!is_code_rx) { continue; }
+
+                    if (out_code_base != nullptr && *out_code_base == 0) { *out_code_base = mi.addr; }
+                    if (out_code_size != nullptr) { *out_code_size += mi.size; }
+
+                    std::memset(g_scan_buf, 0, sizeof(g_scan_buf));
+                    for (u64 sz = 0; sz < mi.size; sz += (ReadChunkSize - OverlapSize)) {
+                        const u64 actual = std::min<u64>(ReadChunkSize, mi.size - sz);
+                        if (R_FAILED(::svcReadDebugProcessMemory(g_scan_buf + OverlapSize, dbg, mi.addr + sz, actual))) {
+                            break;
+                        }
+
+                        if (dump_fp != nullptr) {
+                            /* Write non-overlapping portion only so usb-code.bin matches exact virtual layout. */
+                            const u64 write_off = (sz == 0) ? 0 : OverlapSize;
+                            const u64 write_len = (actual > write_off) ? (actual - write_off) : 0;
+                            if (write_len > 0) {
+                                std::fwrite(g_scan_buf + OverlapSize + write_off, 1, static_cast<size_t>(write_len), dump_fp);
+                                dumped_total += write_len;
+                            }
+                        }
+
+                        const size_t window_len = static_cast<size_t>(actual) + OverlapSize;
+                        const u64 window_base   = (mi.addr + sz) - OverlapSize;
+
+                        for (size_t r = 0; r < N; ++r) {
+                            if (results[r] != PatchResult::NotFound) { continue; }
+                            size_t rel_off = 0;
+                            PatchData pd{ "0x00" };
+                            const PatchResult m = MatchRuleInBuffer(rules[r], g_scan_buf, window_len, &rel_off, &pd);
+                            if (m == PatchResult::PatchedBySft) {
+                                const u64 target = window_base + rel_off;
+                                if (R_SUCCEEDED(::svcWriteDebugProcessMemory(dbg, pd.data, target, pd.size))) {
+                                    results[r] = PatchResult::PatchedBySft;
+                                } else {
+                                    results[r] = PatchResult::FailedWrite;
+                                }
+                            } else if (m == PatchResult::PatchedAlready) {
+                                results[r] = PatchResult::PatchedAlready;
+                            }
+                        }
+
+                        if (actual >= OverlapSize) {
+                            std::memcpy(g_scan_buf, g_scan_buf + ReadChunkSize, OverlapSize);
+                            std::memset(g_scan_buf + OverlapSize, 0, ReadChunkSize);
+                        } else {
+                            const u64 keep = std::min<u64>(OverlapSize, actual);
+                            std::memcpy(g_scan_buf, g_scan_buf + ReadChunkSize + (actual - keep), static_cast<size_t>(keep));
+                            std::memset(g_scan_buf + keep, 0, sizeof(g_scan_buf) - static_cast<size_t>(keep));
+                        }
+                    }
+                }
+
+                if (dump_fp != nullptr) {
+                    std::fclose(dump_fp);
+                    LogLine("usbdp: dumped %s code (%llu bytes) to %s", proc_name,
+                            static_cast<unsigned long long>(dumped_total), UsbDumpPath);
+                }
+
+                ::svcCloseHandle(dbg);
+                return true;
+            }
+
+            LogLine("usbdp: process %s (%016llx) not found", proc_name, static_cast<unsigned long long>(tid));
+            return false;
+        }
+
+        const char *ChargerTypeStr(PsmChargerType t) {
+            switch (t) {
+                case PsmChargerType_Unconnected: return "Unconnected";
+                case PsmChargerType_EnoughPower: return "EnoughPower (USB-PD / Dock-grade)";
+                case PsmChargerType_LowPower:    return "LowPower (5V / non-PD)";
+                case PsmChargerType_NotSupported:return "NotSupported";
+                default:                         return "Unknown";
+            }
+        }
+
+    } // namespace
+
+    void RunAtBoot(const Config &cfg) {
+        g_dp_monitor_armed = cfg.dp_monitor;
+        if (!cfg.dp_monitor && !cfg.diag_dump) {
+            return;
+        }
+
+        const u32 hv = ::hosversionGet();
+        const uint32_t fw_ver = MakeHosVersion(HOSVER_MAJOR(hv), HOSVER_MINOR(hv), HOSVER_MICRO(hv));
+
+        LogLine("usbdp: Direct USB-C DP module active (HOS %u.%u.%u, mode_c=%d no_bw=%d no_lane=%d full_rp=%d dump=%d)",
+                HOSVER_MAJOR(hv), HOSVER_MINOR(hv), HOSVER_MICRO(hv),
+                cfg.force_dp_mode_c ? 1 : 0, cfg.no_bw_downgrade ? 1 : 0,
+                cfg.no_lane_downgrade ? 1 : 0, cfg.force_full_render_pass ? 1 : 0,
+                cfg.diag_dump ? 1 : 0);
+
+        PatchResult nv_res[std::size(kNvServicesRules)]{};
+        PatchResult usb_res[std::size(kUsbRules)]{};
+
+        uint64_t usb_code_base = 0;
+        uint64_t usb_code_size = 0;
+
+        const bool nv_ok  = ApplyRulesToProcess(TidNvServices, "nvservices", fw_ver, cfg,
+                                                kNvServicesRules, nv_res, false, nullptr, nullptr);
+        const bool usb_ok = ApplyRulesToProcess(TidUsb, "usb", fw_ver, cfg,
+                                                kUsbRules, usb_res, cfg.diag_dump,
+                                                &usb_code_base, &usb_code_size);
+
+        /* Query live power / charger state via psm (read-only, safe). */
+        PsmChargerType charger = PsmChargerType_Unconnected;
+        u32 battery_pct = 0;
+        bool psm_ok = false;
+        if (R_SUCCEEDED(::psmInitialize())) {
+            psm_ok = R_SUCCEEDED(::psmGetChargerType(&charger));
+            static_cast<void>(::psmGetBatteryChargePercentage(&battery_pct));
+            ::psmExit();
+        }
+
+        static_cast<void>(fs::CreateDirectory("sdmc:/config"));
+        static_cast<void>(fs::CreateDirectory("sdmc:/config/switch-frame-tap"));
+        if (FILE *f = std::fopen(DiagLogPath, "wb")) {
+            std::fprintf(f, "[switch-frame-tap Direct USB-C DP Diagnostics]\n");
+            std::fprintf(f, "hos_version = %u.%u.%u\n", HOSVER_MAJOR(hv), HOSVER_MINOR(hv), HOSVER_MICRO(hv));
+            std::fprintf(f, "dp_monitor = %d\n", cfg.dp_monitor ? 1 : 0);
+            std::fprintf(f, "psm_ok = %d\n", psm_ok ? 1 : 0);
+            std::fprintf(f, "charger_type = %d (%s)\n", static_cast<int>(charger), ChargerTypeStr(charger));
+            std::fprintf(f, "battery_pct = %u%%\n", battery_pct);
+            std::fprintf(f, "nvservices_found = %d\n", nv_ok ? 1 : 0);
+            for (size_t i = 0; i < std::size(kNvServicesRules); ++i) {
+                std::fprintf(f, "nvservices.%s = %s\n", kNvServicesRules[i].name, PatchResultStr(nv_res[i]));
+            }
+            std::fprintf(f, "usb_found = %d\n", usb_ok ? 1 : 0);
+            std::fprintf(f, "usb_code_base = 0x%016llx\n", static_cast<unsigned long long>(usb_code_base));
+            std::fprintf(f, "usb_code_size = 0x%llx\n", static_cast<unsigned long long>(usb_code_size));
+            for (size_t i = 0; i < std::size(kUsbRules); ++i) {
+                std::fprintf(f, "usb.%s = %s\n", kUsbRules[i].name, PatchResultStr(usb_res[i]));
+            }
+            std::fclose(f);
+        }
+
+        /* Auto-clear one-shot diag dump flag in config.ini so next boot is fast. */
+        if (cfg.diag_dump) {
+            constexpr const char *CfgPath = "sdmc:/config/switch-frame-tap/config.ini";
+            std::string s;
+            if (FILE *rf = std::fopen(CfgPath, "rb")) {
+                char b[512];
+                size_t n = 0;
+                while ((n = std::fread(b, 1, sizeof(b), rf)) > 0) { s.append(b, n); }
+                std::fclose(rf);
+            }
+            const size_t pos = s.find("dp_diag_dump");
+            if (pos != std::string::npos) {
+                size_t end = s.find('\n', pos);
+                if (end == std::string::npos) { end = s.size(); }
+                s.replace(pos, end - pos, "dp_diag_dump = 0");
+                if (FILE *wf = std::fopen(CfgPath, "wb")) {
+                    std::fwrite(s.data(), 1, s.size(), wf);
+                    std::fclose(wf);
+                }
+            }
+        }
+    }
+
+}

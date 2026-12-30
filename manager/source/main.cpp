@@ -199,9 +199,9 @@ namespace {
     /* ---- settings (config.ini) ------------------------------------------ */
 
     const char *const QualityNames[]  = { "High", "Medium", "Low" };
-    const char *const ConnKeys[]      = { "usb", "webcam", "webcam-any", "network" };
-    const char *const ConnNames[]     = { "USB - PC viewer", "USB - webcam (OBS)", "USB - webcam (any app)", "Network" };
-    constexpr int ConnCount = 4, ConnNetwork = 3;
+    const char *const ConnKeys[]      = { "usb", "webcam", "webcam-any", "network", "dp-monitor" };
+    const char *const ConnNames[]     = { "USB - PC viewer", "USB - webcam (OBS)", "USB - webcam (any app)", "Network", "USB-C Monitor (Direct DP)" };
+    constexpr int ConnCount = 5, ConnNetwork = 3, ConnDpMonitor = 4;
     const char *const QualityKeys[]   = { "high", "medium", "low" };
     const int KeyframeFrames[]        = { 30, 60, 120, 240 };
     const char *const KeyframeNames[] = { "Every 0.5 s", "Every second", "Every 2 s", "Every 4 s" };
@@ -233,7 +233,12 @@ namespace {
         bool hb_docked = false;   /* v0.7.18: homebrew is told the console is docked (1080p); the next app started */
         bool viewer_input = false;/* v0.7.20: a controller on the viewer's PC plays the console; right away */
         bool update_betas = false;/* v0.7.14: "Check for updates" offers pre-releases too (this app's own key) */
-        int conn = 0;           /* v0.7: connection - 0 USB (PC viewer), 1 USB webcam, 2 (v0.7.7) USB webcam NV12, 3 network; from the next boot */
+        int conn = 0;           /* connection - 0 USB, 1 webcam, 2 webcam-any, 3 network, 4 direct USB-C DP monitor */
+        bool dp_mode_c = true;
+        bool dp_no_bw = true;
+        bool dp_no_lane = true;
+        bool dp_full_rp = false;
+        bool dp_diag_dump = false;
     };
 
     bool IniGet(const std::string &ini, const char *key, std::string *out) {
@@ -292,7 +297,12 @@ namespace {
         /* the v0.4-v0.7 keys first, then the one that replaced them */
         if (IniGet(ini, "usb_mode", &v) && v == "webcam") { s.conn = 1; }
         if (IniGet(ini, "network", &v) && v == "1") { s.conn = ConnNetwork; }
-        if (IniGet(ini, "connection", &v)) { s.conn = v == "network" ? ConnNetwork : v == "webcam-any" ? 2 : v == "webcam" ? 1 : 0; }
+        if (IniGet(ini, "connection", &v)) { s.conn = v == "dp-monitor" ? ConnDpMonitor : v == "network" ? ConnNetwork : v == "webcam-any" ? 2 : v == "webcam" ? 1 : 0; }
+        if (IniGet(ini, "dp_force_mode_c", &v)) { s.dp_mode_c = v != "0"; }
+        if (IniGet(ini, "dp_no_bw_downgrade", &v)) { s.dp_no_bw = v != "0"; }
+        if (IniGet(ini, "dp_no_lane_downgrade", &v)) { s.dp_no_lane = v != "0"; }
+        if (IniGet(ini, "dp_force_full_render_pass", &v)) { s.dp_full_rp = v == "1"; }
+        if (IniGet(ini, "dp_diag_dump", &v)) { s.dp_diag_dump = v == "1"; }
         if (IniGet(ini, "screenshot_buttons", &v)) { const int k = std::atoi(v.c_str()); if (k >= 0 && k <= ComboCustom) { s.shot_combo = k; } }
         if (IniGet(ini, "screenshot_custom", &v)) { s.shot_mask = sft::shotbuttons::Parse(v.c_str(), &s.shot_capture); }
         return s;
@@ -359,10 +369,17 @@ namespace {
             "# viewer_input: 1 = a controller, keyboard or mouse on the PC plays the Switch through the PC viewer (an extra Pro Controller, beta)\n"
             "viewer_input = %d\n"
             "# update_betas: 1 = Check for updates in the app also offers betas (pre-releases)\n"
-            "update_betas = %d\n",
+            "update_betas = %d\n"
+            "# Direct USB-C DP Monitor mode (connection = dp-monitor): leaves usb:ds untouched and patches usb/nvservices\n"
+            "dp_force_mode_c = %d\n"
+            "dp_no_bw_downgrade = %d\n"
+            "dp_no_lane_downgrade = %d\n"
+            "dp_force_full_render_pass = %d\n"
+            "dp_diag_dump = %d\n",
             QualityKeys[s.quality], KeyframeFrames[s.keyframe], s.usb_gop, s.cap720 ? "720" : "1080", s.scale1080 ? 1 : 0, s.mem_boost ? 1 : 0,
             DelaySeconds[s.delay], s.any_fw ? 1 : 0, s.shot ? 1 : 0, s.shot_combo, custom, s.shot_album ? "album" : "app", s.detach_home ? 1 : 0, s.screen_off ? 1 : 0, s.early.c_str(),
-            s.audio ? 1 : 0, s.volume, ConnKeys[s.conn], s.home_menu ? 1 : 0, s.overlays ? 1 : 0, s.hb_docked ? 1 : 0, s.viewer_input ? 1 : 0, s.update_betas ? 1 : 0);
+            s.audio ? 1 : 0, s.volume, ConnKeys[s.conn], s.home_menu ? 1 : 0, s.overlays ? 1 : 0, s.hb_docked ? 1 : 0, s.viewer_input ? 1 : 0, s.update_betas ? 1 : 0,
+            s.dp_mode_c ? 1 : 0, s.dp_no_bw ? 1 : 0, s.dp_no_lane ? 1 : 0, s.dp_full_rp ? 1 : 0, s.dp_diag_dump ? 1 : 0);
         std::fclose(f);
         return true;
     }
@@ -522,7 +539,7 @@ namespace {
         }
 
         /* v0.4: the mode this boot is in (the sysmodule's word), else config.ini */
-        int RunningConn() { return have_status ? ((st.reserved3 & 2) ? ConnNetwork : (st.reserved3 & 1) ? ((st.reserved3 & 8) ? 2 : 1) : 0) : set.conn; }
+        int RunningConn() { return have_status ? ((st.reserved3 & 128) ? ConnDpMonitor : (st.reserved3 & 2) ? ConnNetwork : (st.reserved3 & 1) ? ((st.reserved3 & 8) ? 2 : 1) : 0) : set.conn; }
         bool RunningWebcam() { return RunningConn() == 1 || RunningConn() == 2; }
         bool RunningHomeMenu() { return have_status ? (st.reserved3 & 16) != 0 : set.home_menu; }   /* v0.7.14 */
         bool RunningOverlays() { return have_status ? (st.reserved3 & 32) != 0 : set.overlays; }     /* v0.7.14 */
@@ -603,6 +620,7 @@ namespace {
                 case 1: return "Webcam (OBS)";
                 case 2: return "Webcam (any app)";
                 case ConnNetwork: return "Network  " + IpString();
+                case ConnDpMonitor: return "USB-C DP Monitor";
                 default: return "USB";
             }
         }
@@ -697,8 +715,18 @@ namespace {
                     "H.264 up to 1080p60, for OBS - picture only. USB - webcam (any app): an uncompressed camera the "
                     "Windows Camera app, browsers, Discord or Zoom can open - 720p at 25 fps or 432p at 60. Network: the viewer "
                     "app over Wi-Fi or the dock's LAN port, so you can play docked; set the viewer to Network too. A LAN adapter "
-                    "or strong 5 GHz Wi-Fi at Medium quality works best. Changes need a restart.",
+                    "or strong 5 GHz Wi-Fi at Medium quality works best. USB-C Monitor (Direct DP): leaves usb:ds untouched and "
+                    "patches usb/nvservices DP Alt Mode (Pin C 4-lane, full OLED bandwidth) for direct USB-C monitors. Changes need a restart.",
                     [this] { return (have_status && RunningConn() != set.conn) ? ui::Warn : ui::Ink; }));
+                p.rows.push_back(Toggle("DP Pin Assignment C (4-lane)", [this] { return set.dp_mode_c; },
+                    [this](int) { set.dp_mode_c = !set.dp_mode_c; SavedForBoot("update DP Pin C"); },
+                    "For USB-C Monitor (Direct DP): forces 4-lane DP Alt Mode (0x406) in usb sysmodule. Recommended for Dell UltraSharp High Resolution mode."));
+                p.rows.push_back(Toggle("DP unlock OLED bandwidth & lanes", [this] { return set.dp_no_bw && set.dp_no_lane; },
+                    [this](int) { const bool v = !(set.dp_no_bw && set.dp_no_lane); set.dp_no_bw = v; set.dp_no_lane = v; SavedForBoot("update DP link training"); },
+                    "For USB-C Monitor (Direct DP): disables HBR2->HBR and 4->2 lane downgrades in nvservices on Switch OLED."));
+                p.rows.push_back(Toggle("DP dump USB diag on next boot", [this] { return set.dp_diag_dump; },
+                    [this](int) { set.dp_diag_dump = !set.dp_diag_dump; SavedForBoot("run one-shot USB-PD diag dump"); },
+                    "One-shot diagnostic: writes sdmc:/config/switch-frame-tap/usbdp-diag.log and usb-code.bin on the next boot, then resets to off."));
                 p.rows.push_back(Choice("Stream volume", [this] { return std::to_string(set.volume) + "%"; },
                     [this](int d) {
                         const unsigned previous = set.volume;
