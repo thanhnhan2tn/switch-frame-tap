@@ -103,5 +103,22 @@ int main(int argc, char **argv) {
     DrawProgressCard("Get extras", "ReverseNX-RT", "Downloading...", 0.42, "From the official GitHub release");
     DrawHints({ { "", 'B', "Cancel" } }, 0);
     Save(surf, out, "12-install");
+    App dp;
+    dp.fw = MAKEHOSVERSION(22, 0, 0);
+    dp.set.conn = ConnDpMonitor;
+    g_st.state = 6;
+    g_st.reserved3 = 128;
+    dp.Refresh();
+    dp.Build();
+    for (unsigned code = 0; code <= 12; ++code) {
+        g_st.reserved3 = 128 | (code << 8);
+        dp.Refresh();
+        if (code == 2 && dp.StateTitle() != "Switch supplying power") return 2;
+        if (code == 7 && dp.StateTitle() != "TV mode active") return 2;
+        if (dp.StateTitle().empty() || dp.StateDetail().empty() || dp.StateTitle() == "Test install") return 2;
+        std::printf("%u %s\n", code, dp.StateTitle().c_str());
+        if (code == 2 || code == 7 || code == 11)
+            Shot(dp, surf, out, ("dp-" + std::to_string(code)).c_str(), 0, true, 1);
+    }
     return 0;
 }

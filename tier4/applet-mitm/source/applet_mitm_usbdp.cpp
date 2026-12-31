@@ -5,6 +5,7 @@
 #include <stratosphere.hpp>
 #include <switch.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -13,7 +14,20 @@ namespace ams::mitm::applet::usbdp {
 
     constinit bool g_dp_monitor_armed = false;
 
+    using sft::dp::Stage;
+    static constinit std::atomic<uint32_t> g_status_bits{0};
+    uint32_t MonitorStatusBits() { return g_status_bits.load(std::memory_order_relaxed); }
+
     namespace {
+        constexpr const char *DiagLogPath  = "sdmc:/config/switch-frame-tap/usbdp-diag.log";
+        constexpr const char *PreviousLog = "sdmc:/config/switch-frame-tap/usbdp-diag.prev.log";
+        bool RotateLog() {
+            fs::DirectoryEntryType type{};
+            if (R_FAILED(fs::GetEntryType(&type, DiagLogPath))) return true;
+            static_cast<void>(fs::DeleteFile(PreviousLog));
+            return R_SUCCEEDED(fs::RenameFile(DiagLogPath, PreviousLog));
+        }
+
 
         constexpr size_t ReadChunkSize = 0x1000;
         constexpr size_t OverlapSize   = 0x9F;
@@ -21,7 +35,6 @@ namespace ams::mitm::applet::usbdp {
 
         constexpr const char *CfgDir       = "sdmc:/config/switch-frame-tap";
         constexpr const char *CfgPath      = "sdmc:/config/switch-frame-tap/config.ini";
-        constexpr const char *DiagLogPath  = "sdmc:/config/switch-frame-tap/usbdp-diag.log";
         constexpr const char *UsbDumpPath  = "sdmc:/config/switch-frame-tap/usb-code.bin";
 
         bool WriteAllFs(const char *path, const void *data, size_t size) {
@@ -269,6 +282,10 @@ namespace ams::mitm::applet::usbdp {
                 fs::CloseFile(f);
                 return false;
             }
+            if (fsz < 0 || static_cast<u64>(fsz) + size > sft::dp::LogLimit) {
+                fs::CloseFile(f);
+                return RotateLog() && WriteAllFs(path, data, size);
+            }
             const Result rc = fs::WriteFile(f, fsz, data, size, fs::WriteOption::Flush);
             fs::CloseFile(f);
             return R_SUCCEEDED(rc);
@@ -300,6 +317,7 @@ namespace ams::mitm::applet::usbdp {
         constinit os::ThreadType g_pd_mon_thread{};
         constinit bool g_pd_mon_started = false;
 
+        static Stage g_patch_status = Stage::Unknown;
         void PdMonitorThread(void *) {
             PsmChargerType last_charger = PsmChargerType_Unconnected;
             UsbPdStatus last_status{};
@@ -308,8 +326,12 @@ namespace ams::mitm::applet::usbdp {
             ::Result last_omm_rc = 0;
             u8 last_mode = 0xff;
             const char *last_stage = "";
-            for (int sec = 0; sec < 900; sec += 2) {
-                os::SleepThread(TimeSpan::FromSeconds(2));
+            const auto started = armGetSystemTick();
+            u64 last_write = 0;
+            unsigned delay = 1;
+            sft::dp::Sampling sampling{};
+            for (;;) {
+                os::SleepThread(TimeSpan::FromSeconds(delay));
                 PsmChargerType chg = PsmChargerType_Unconnected;
                 Service mgr{};
                 Service omm{};
@@ -342,9 +364,15 @@ namespace ams::mitm::applet::usbdp {
                     ::serviceClose(&omm);
                 }
                 const bool pd_ok = R_SUCCEEDED(pd_rc);
-                if (sec == 0 || (sec + 2) % 60 == 0 || chg != last_charger || psm_rc != last_psm_rc ||
+                const auto observed = sft::dp::Observe(pd_ok, st.flags, R_SUCCEEDED(omm_rc), mode);
+                g_status_bits.store(sft::dp::Pack(g_patch_status == Stage::Unknown ? observed : g_patch_status), std::memory_order_relaxed);
+                const u64 sec = armTicksToNs(armGetSystemTick() - started) / 1000000000ULL;
+                const bool changed = chg != last_charger || psm_rc != last_psm_rc ||
                     pd_rc != last_pd_rc || omm_rc != last_omm_rc || mode != last_mode ||
-                    std::strcmp(stage, last_stage) != 0 || st != last_status) {
+                    std::strcmp(stage, last_stage) != 0 || st != last_status;
+                delay = sampling.NextSeconds(changed);
+                if (changed || sec - last_write >= 900) {
+                    last_write = sec;
                     last_charger = chg;
                     last_status = st;
                     last_psm_rc = psm_rc;
@@ -355,9 +383,9 @@ namespace ams::mitm::applet::usbdp {
                     char line[384];
                     const int len = std::snprintf(
                         line, sizeof(line),
-                        "live[+%ds]: charger=%d psm_rc=0x%x pd_ok=%d pd_stage=%s pd_rc=0x%x flags=0x%08x "
+                        "live[+%llus]: charger=%d psm_rc=0x%x pd_ok=%d pd_stage=%s pd_rc=0x%x flags=0x%08x "
                         "(connected=%u dp=%u dr=%u src=%u bit9=%u devtype=%u) pdo=0x%08x rdo=0x%08x vid=0x%04x pid=0x%04x omm_mode=%u omm_rc=0x%x stage=%s\n",
-                        sec + 2, static_cast<int>(chg), psm_rc, pd_ok ? 1 : 0, stage, pd_rc,
+                        static_cast<unsigned long long>(sec), static_cast<int>(chg), psm_rc, pd_ok ? 1 : 0, stage, pd_rc,
                         st.flags,
                         st.flags & 1u,
                         (st.flags >> 8) & 1u,
@@ -366,11 +394,11 @@ namespace ams::mitm::applet::usbdp {
                         (st.flags >> 9) & 1u,
                         (st.flags >> 17) & 0xFu,
                         st.current_pdo, st.current_rdo, st.vid, st.pid, static_cast<unsigned>(mode), omm_rc,
-                        ConnectionStage(pd_ok, st.flags, R_SUCCEEDED(omm_rc), mode));
+                        sft::dp::Name(observed));
                     if (len > 0 && static_cast<size_t>(len) < sizeof(line)) {
                         static_cast<void>(AppendFs(DiagLogPath, line, static_cast<size_t>(len)));
                     }
-                    LogLine("usbdp: %s", line);
+
                 }
             }
         }
@@ -480,7 +508,7 @@ namespace ams::mitm::applet::usbdp {
             }
         }
 
-        const bool wrote_diag = WriteAllFs(DiagLogPath, report.data(), report.size());
+        const bool wrote_diag = RotateLog() && WriteAllFs(DiagLogPath, report.data(), report.size());
         LogLine("usbdp: wrote %s (%zu B) ok=%d", DiagLogPath, report.size(), wrote_diag ? 1 : 0);
 
         if (cfg.diag_dump) {
@@ -488,11 +516,25 @@ namespace ams::mitm::applet::usbdp {
         }
 
         if (cfg.dp_monitor && !g_pd_mon_started) {
+            const auto complete = [](const auto &results) {
+                for (auto result : results) {
+                    if (result != PatchResult::Skipped && result != PatchResult::Disabled &&
+                        result != PatchResult::PatchedAlready && result != PatchResult::PatchedBySft) return false;
+                }
+                return true;
+            };
+            if (!allow_patches || !usb_ok || !nv_ok || !complete(usb_res) || !complete(nv_res)) {
+                g_patch_status = allow_patches ? Stage::PatchFailed : Stage::Unsupported;
+                g_status_bits.store(sft::dp::Pack(g_patch_status));
+            }
             if (R_SUCCEEDED(os::CreateThread(std::addressof(g_pd_mon_thread), PdMonitorThread, nullptr,
                                              g_pd_mon_stack, sizeof(g_pd_mon_stack),
                                              os::DefaultThreadPriority))) {
                 g_pd_mon_started = true;
                 os::StartThread(std::addressof(g_pd_mon_thread));
+            } else {
+                g_status_bits.store(sft::dp::Pack(Stage::MonitorFailed));
+                LogLine("usbdp: status monitor thread unavailable");
             }
         }
     }

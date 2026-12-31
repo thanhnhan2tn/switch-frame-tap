@@ -32,6 +32,7 @@
 #include <functional>
 #include "../../common/sound_patch.hpp"
 #include "../../tier4/applet-mitm/source/stream_volume.hpp"
+#include "../../tier4/applet-mitm/source/usbdp_status.hpp"
 #include "../../tier4/applet-mitm/source/shot_buttons.hpp"
 #ifdef SFT_PREVIEW
 #include "preview_extras.hpp"   /* tools/manager-preview: the PC preview's stand-ins */
@@ -554,6 +555,31 @@ namespace {
             return b;
         }
 
+        struct MonitorCard {
+            const char *title;
+            const char *detail;
+            SDL_Color color;
+        };
+
+        MonitorCard Monitor() const {
+            using sft::dp::Stage;
+            switch (sft::dp::Unpack(st.reserved3)) {
+                case Stage::Detached: return {"Waiting for USB-C", "Connect a powered DisplayPort monitor.", ui::Faint};
+                case Stage::Source: return {"Switch supplying power", "Waiting for the monitor to supply power over USB-C.", ui::Warn};
+                case Stage::WaitDfp: return {"Waiting for USB host role", "Power role is correct. Data role is still pending.", ui::Acc};
+                case Stage::WaitDp: return {"Waiting for DisplayPort", "USB host role acquired. DP Alt Mode is pending.", ui::Acc};
+                case Stage::WaitReady: return {"DisplayPort active", "Waiting for the monitor ready signal.", ui::Acc};
+                case Stage::WaitTv: return {"Monitor ready", "Waiting for the console to enter TV mode.", ui::Acc};
+                case Stage::Tv: return {"TV mode active", "The console reports TV mode. Picture and audio are unverified.", ui::Good};
+                case Stage::NoPd: return {"Power status unavailable", "USB PD service unavailable. Checking again automatically.", ui::Warn};
+                case Stage::NoMode: return {"TV mode unknown", "DisplayPort is ready. Console mode is unavailable.", ui::Warn};
+                case Stage::Unsupported: return {"Unsupported firmware", "Display patches are off. Use a build verified for this firmware.", ui::Bad};
+                case Stage::PatchFailed: return {"Display patches incomplete", "Check usbdp-diag.log for the failed USB or display rule.", ui::Bad};
+                case Stage::MonitorFailed: return {"Status monitor offline", "The USB-C status thread could not start.", ui::Bad};
+                default: return {"USB-C monitor", "Waiting for status from a compatible sysmodule.", ui::Acc};
+            }
+        }
+
         /* the status card: what the sysmodule is doing, and what to do next */
         std::string StateTitle() {
             if (!installed) { return "Not installed"; }
@@ -562,6 +588,7 @@ namespace {
                 return LowMemoryBoot() ? "Not started" : "Starting soon";
             }
             if (!have_status) { return "Running"; }
+            if (RunningConn() == ConnDpMonitor) return Monitor().title;
             switch (st.state) {
                 case 0: return "Starting";
                 case 1: return "Off";
@@ -585,6 +612,7 @@ namespace {
             }
             if (!have_status) { return "An older version answered - update the sysmodule."; }
             char b[160];
+            if (RunningConn() == ConnDpMonitor) return Monitor().detail;
             switch (st.state) {
                 case 0: return "It waits for a game.";
                 case 1: return "Turn on \"Stream to PC\" below to stream again.";
@@ -609,6 +637,7 @@ namespace {
         }
 
         SDL_Color StreamColor() {
+            if (installed && running && have_status && RunningConn() == ConnDpMonitor) return Monitor().color;
             if (!installed || (running && have_status && (st.state == 5 || st.state == 7))) { return ui::Bad; }
             if (!running || !have_status) { return ui::Warn; }
             if (st.state == 4) { return ui::Good; }
@@ -679,7 +708,10 @@ namespace {
             {
                 Page p{ "Home", {} };
                 p.rows.push_back({ Kind::Hero, "", nullptr, nullptr, nullptr, "", nullptr, {} });
-                p.rows.push_back(Toggle("Stream to PC", [this] { return StreamOn(); }, [this](int) { SetStream(!StreamOn()); },
+                if (RunningConn() == ConnDpMonitor) {
+                    p.rows.push_back(Info("Video output", [] { return std::string("Direct USB-C"); }, [] { return ui::Acc; },
+                        "No PC viewer needed. Change Connection on the Stream page and restart to switch modes."));
+                } else p.rows.push_back(Toggle("Stream to PC", [this] { return StreamOn(); }, [this](int) { SetStream(!StreamOn()); },
                     "Off: the sysmodule leaves the game alone (no debugging, cheats work) and sends nothing. "
                     "The same switch as in the overlay; it is remembered across reboots."));
                 p.rows.push_back(Toggle("Start with the console", [this] { return installed && boot; }, [this](int) { SetBoot(!boot); }, boot_help,
@@ -1129,7 +1161,7 @@ namespace {
         cx += ui::Chip(a.ConnShort(), cx, cy, ui::Acc) + 8;
         if (a.RunningHomeMenu()) { cx += ui::Chip("HOME menu", cx, cy, ui::Good) + 8; }
         if (a.RunningOverlays()) { cx += ui::Chip("Overlays", cx, cy, ui::Good) + 8; }
-        if (!a.StreamOn() && a.installed) { cx += ui::Chip("Stream off", cx, cy, ui::Faint) + 8; }
+        if (a.RunningConn() != ConnDpMonitor && !a.StreamOn() && a.installed) { cx += ui::Chip("Stream off", cx, cy, ui::Faint) + 8; }
         if (a.upd == App::Upd::Found) { ui::Chip("Update " + a.upd_rel.tag + " available", cx, cy, ui::Warn); }
         if (streaming) {
             char b[32];

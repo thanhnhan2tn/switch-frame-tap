@@ -10,6 +10,7 @@
  */
 #pragma once
 #include "applet_mitm_usbdp.hpp"
+#include "usbdp_status.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -268,14 +269,7 @@ namespace ams::mitm::applet::usbdp {
 
     /* Sampled HOS state. TV mode alone cannot confirm a visible image. */
     constexpr const char *ConnectionStage(bool pd_ok, uint32_t flags, bool omm_ok, uint8_t mode) {
-        if (!pd_ok) { return "pd_unavailable"; }
-        if (!(flags & 1)) { return "detached"; }
-        if (flags & 0x10) { return "source"; }
-        if ((flags & 0xc) != 8) { return "sink_wait_dfp"; }
-        if (!(flags & 0x100)) { return "sink_wait_dp"; }
-        if (!(flags & 0x200)) { return "dp_wait_ready"; }
-        if (!omm_ok || mode > 1) { return "mode_unknown"; }
-        return mode == 1 ? "tv_mode" : "ready_wait_tv";
+        return sft::dp::Name(sft::dp::Observe(pd_ok, flags, omm_ok, mode));
     }
 
     constexpr bool RuleEnabled(PatchToggle toggle, uint32_t fw, const Config &cfg) {

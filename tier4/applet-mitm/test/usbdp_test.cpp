@@ -219,6 +219,32 @@ int main() {
         for (auto key : {"vic","exec","dbg","live","usb","net","audio","homemenu","screenoff","vinput"})
             Check(!af::Contains(out,n,key), key);
     }
+    {
+        using namespace sft::dp;
+        for (unsigned code = 0; code <= static_cast<unsigned>(Stage::MonitorFailed); ++code) {
+            for (unsigned low = 0; low < 256; ++low) {
+                const auto packed = Pack(static_cast<Stage>(code)) | low;
+                Check((packed & 0xff) == low, "preserve existing IPC flags");
+                Check(static_cast<unsigned>(Unpack(packed)) == code, "decode Manager stage");
+            }
+        }
+        Check(Unpack(0xffff) == Stage::Unknown, "unknown status from future sysmodule");
+        Sampling monitor{};
+        unsigned samples = 0, seconds = 0;
+        while (seconds < 86400) {
+            seconds += monitor.NextSeconds(samples++ == 0);
+        }
+        Check(samples < 17400 && monitor.quiet == 30, "bounded polling after 24 hours");
+        Check(monitor.NextSeconds(true) == 1, "return to rapid polling after long idle");
+        for (unsigned i = 0; i < 10000; ++i) {
+            Check(Observe(true, 0, true, 1) == Stage::Detached, "stale TV after detach");
+            Check(Observe(true, 0x3b, true, 0) == Stage::Source, "source after attach");
+            Check(Observe(true, 0x2010b, true, 0) == Stage::WaitReady, "waiting for HPD");
+            Check(Observe(true, 0x2030b, true, 1) == Stage::Tv, "TV mode after HPD");
+            Check(Observe(false, 0x2030b, true, 1) == Stage::NoPd, "service unavailable");
+            Check(Observe(true, 0x2030b, false, 1) == Stage::NoMode, "OMM unavailable");
+        }
+    }
     if (g_fail == 0) {
         std::printf("usbdp_test: ALL PASS\n");
         return 0;

@@ -24,6 +24,7 @@ namespace ams::mitm::applet::usbdp {
 
     /* True when this boot is running in Direct USB-C DP Monitor mode. */
     extern bool g_dp_monitor_armed;
+    uint32_t MonitorStatusBits();
 
     /* Called once at boot from Main() after LoadArm(). Safe to call even when
      * dp_monitor is false (does nothing unless dp_monitor or diag_dump is set). */

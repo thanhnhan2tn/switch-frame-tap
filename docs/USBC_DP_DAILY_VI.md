@@ -1,6 +1,6 @@
 # Dùng Switch OLED với Dell U2723QE qua một cáp USB-C
 
-**Trạng thái hiện tại — thử nghiệm.** Mốc khôi phục là commit `87878d8` trên HOS 22.0.0. Chưa có log phần cứng sau bản khôi phục sink và chưa xác nhận đủ điều kiện thay dock chính. Mục tiêu trước mắt là hình ổn định ở 1080p60, sạc trong lúc chơi, âm thanh qua đường xuất hình khi có thiết bị phát, tự trở lại handheld sau khi rút. USB hub, Ethernet và các chức năng riêng của dock cần đánh giá riêng.
+**Trạng thái hiện tại — thử nghiệm.** Mốc trước khi thêm giám sát là commit `4a48b8d` (Daily RC1) trên HOS 22.0.0. Chưa có log phần cứng sau bản khôi phục sink và chưa xác nhận đủ điều kiện thay dock chính. Mục tiêu trước mắt là hình ổn định ở 1080p60, sạc trong lúc chơi, âm thanh qua đường xuất hình khi có thiết bị phát, tự trở lại handheld sau khi rút. USB hub, Ethernet và các chức năng riêng của dock cần đánh giá riêng.
 
 ## Dùng hằng ngày sau khi đạt điều kiện phát hành
 
@@ -13,7 +13,16 @@
 
 Hai log trước bản 87878d8 có năm đợt kết nối. Bốn đợt ghi nhận Switch là nguồn. Một đợt ghi nhận DP và PDO 15 V/3 A, nhưng dùng bit sẵn sàng tổng hợp và thiếu OMM. Không xác định được tỷ lệ hiển thị thành công từ các mẫu này. Bản 87878d8 chỉ nối lại luồng gốc nếu chip đã chuyển sang nhận điện khi HOS đang xử lý nhánh cấp điện. Thiết bị giữ nguyên vai trò nguồn vẫn là trở ngại chính.
 
-Chạy `python3 tools/usbdp_report.py` trên Mac khi ổ SWITCH SD đã gắn, hoặc truyền đường dẫn tới một tệp `usbdp-diag.log`. Chương trình chỉ đọc. Log hiện tại lấy mẫu mỗi 2 giây trong 15 phút, ghi thay đổi và mốc mỗi phút. Trạng thái rất ngắn có thể bị bỏ sót. Boot mới ghi đè log nên cần lưu bản sao trước khi boot tiếp.
+Chạy `python3 tools/usbdp_report.py` trên Mac khi ổ SWITCH SD đã gắn, hoặc truyền đường dẫn tới một tệp `usbdp-diag.log`. Chương trình chỉ đọc. Bản Monitor Preview theo dõi trong suốt thời gian sysmodule chạy. Sau một thay đổi, khoảng cách giữa hai lần đọc là 1 giây, tăng lên 2 rồi 5 giây khi ổn định. Thay đổi ngắn giữa hai lần đọc có thể bị bỏ sót. Ghi log khi trạng thái đổi và sau 15 phút không đổi. Thời gian tính từ khi luồng giám sát bắt đầu bằng bộ đếm hệ thống.
+
+Giữ tối đa hai tệp, mỗi tệp 256 KiB. Khi boot hoặc đầy tệp hiện tại, chuyển log sang `usbdp-diag.prev.log`. Có thể đọc riêng tệp trước bằng cách truyền đường dẫn cho công cụ. Khi xoay do đầy, phiên kết nối có thể nằm trên hai tệp.
+
+## Gói Monitor Preview cho máy đã cài Daily
+
+1. Sao lưu cả sysmodule và Manager đang dùng. Giải nén gói cập nhật vào gốc thẻ SD. Gói chỉ thay đổi hai tệp `atmosphere/contents/0100000000000C20/exefs.nsp` và `switch/switch-frame-tap/switch-frame-tap.nro`. Giữ nguyên launcher, cấu hình và cờ boot. Không dùng gói này cho máy chưa cài Switch Frame Tap.
+2. Khởi động lại một lần. Nếu đã chọn DP, vào Home của Switch Frame Tap để xem kết nối. Khi máy vẫn đang cấp điện, thẻ trạng thái sẽ hiện **Switch supplying power**. Nếu hiển thị **TV mode active**, hệ điều hành đã báo chế độ TV. Vẫn cần tín hiệu thực để xác nhận Dell có hình.
+3. Nếu Manager hiện **Display patches incomplete**, xem các dòng lỗi trong log. **Unsupported firmware** nghĩa là bản này không áp dụng patch trên phiên bản đó. Khi dùng Manager cũ sẽ không có thông tin mới. Nếu cần quay lại, khôi phục cả hai tệp đã sao lưu rồi boot lại.
+4. Bộ theo dõi chỉ đọc trạng thái. Mất dịch vụ thì thử đọc lại ở chu kỳ kế tiếp. Không phát lệnh PR_SWAP, reset cổng hoặc ép TV Mode. Không dùng chức năng cập nhật upstream để cập nhật bản tùy chỉnh này.
 
 | Trạng thái | Hướng kiểm tra |
 |---|---|
@@ -30,7 +39,7 @@ Chạy `python3 tools/usbdp_report.py` trên Mac khi ổ SWITCH SD đã gắn, h
 
 1. **Giảm tải nền — đã thực hiện trong bản tối ưu.** Loại cờ khởi chạy VIC, debug capture, stream HOME và mã hóa cho DP. Bỏ lượt quét tính dung lượng nếu không dump. Ghi nhãn trạng thái và chặn patch trên firmware mới hơn. Chưa đo tải CPU, pin và độ trễ trên Switch.
 2. **Ưu tiên cao nhất — tìm nguyên nhân giữ vai trò nguồn.** Dùng bộ phân tích PD xuyên tuyến hỗ trợ DP Alt Mode và đo VBUS đồng bộ trên bàn thử. Đối chiếu CC, Source Capabilities, Request, Accept, PS_RDY, trạng thái nguồn OTG, sự kiện PTM và vai trò dữ liệu. Xác định Dell có gửi hoặc nhận yêu cầu đổi vai trò hay không. Nếu tìm thấy đường điều phối chuẩn được xác thực trên OLED, thử một yêu cầu có giới hạn mỗi phiên, dừng khi bị từ chối, lỗi, hết thời gian hoặc tháo cáp. Khi chưa xác minh, giữ nguyên điều khiển nguồn HOS. Không gọi lệnh chip trực tiếp hay lặp reset.
-3. **Theo dõi lâu dài.** Thay cửa sổ 15 phút bằng sự kiện gắn/tháo, sleep/wake và thay đổi chế độ nếu xác minh được API. Lưu vòng hai phiên log có giới hạn dung lượng, kèm thời gian thực, mã lỗi và số lần khôi phục. Hiện trạng thái gần nhất trong Manager. Tách rõ đã chọn DP, đã áp patch và đã vào TV Mode.
+3. **Theo dõi lâu dài — đã thêm lấy mẫu thích ứng, hai tệp log và trạng thái Manager.** Tiếp theo cần xác minh API sự kiện gắn/tháo và sleep/wake, đo điện năng thực, thêm bộ đếm khôi phục khi có đường xử lý phần cứng đã kiểm chứng.
 4. **Ổn định hiển thị.** Chỉ khi nhận nguồn ổn định mới kiểm tra VDO thực và cấu hình chân được màn hỗ trợ. Kiểm tra HPD muộn, mất HPD, sleep/wake và chuyển input. Dừng mọi khôi phục khi tháo cáp. Nếu OMM đã chuyển mà Dell đen, kiểm tra liên kết DP và EDID trên bàn thử. Không suy ra có hình từ một cờ phần mềm.
 5. **Phát hành.** Dùng bộ gá tự động hoặc thu thập qua sử dụng tự nhiên. Không yêu cầu người dùng lặp lại từng lần cắm. Giữ một bản ổn định và một bản thử nghiệm riêng, chỉ thay bản ổn định khi vượt qua các tiêu chí bên dưới.
 
