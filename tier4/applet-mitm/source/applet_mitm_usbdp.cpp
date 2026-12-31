@@ -30,7 +30,7 @@ namespace ams::mitm::applet::usbdp {
 
 
         constexpr size_t ReadChunkSize = 0x1000;
-        constexpr size_t OverlapSize   = 0x9F;
+        constexpr size_t OverlapSize   = 0xDB;
         alignas(0x10) constinit uint8_t g_scan_buf[ReadChunkSize + OverlapSize] = {};
 
         constexpr const char *CfgDir       = "sdmc:/config/switch-frame-tap";
@@ -322,6 +322,9 @@ namespace ams::mitm::applet::usbdp {
             PsmChargerType last_charger = PsmChargerType_Unconnected;
             UsbPdStatus last_status{};
             ::Result last_psm_rc = 0;
+            ::Result last_power_rc = 0;
+            u32 last_role = 0;
+            bool last_otg = false;
             ::Result last_pd_rc = 0;
             ::Result last_omm_rc = 0;
             u8 last_mode = 0xff;
@@ -349,8 +352,14 @@ namespace ams::mitm::applet::usbdp {
                         omm_rc = ::smGetService(&omm, "omm");
                     }
                 }
+                PsmBatteryChargeInfoFields power{};
+                ::Result power_rc = psm_rc;
                 if (R_SUCCEEDED(psm_rc)) {
                     psm_rc = ::psmGetChargerType(&chg);
+                    // Observe PTM independently of the USB snapshot. A stale
+                    // or unavailable reading must never drive port policy.
+                    power_rc = ::psmGetBatteryChargeInfoFields(&power);
+                    if (R_FAILED(power_rc)) power = {};
                     ::psmExit();
                 }
                 UsbPdStatus st{};
@@ -368,7 +377,8 @@ namespace ams::mitm::applet::usbdp {
                 g_status_bits.store(sft::dp::Pack(g_patch_status == Stage::Unknown ? observed : g_patch_status), std::memory_order_relaxed);
                 const u64 sec = armTicksToNs(armGetSystemTick() - started) / 1000000000ULL;
                 const bool changed = chg != last_charger || psm_rc != last_psm_rc ||
-                    pd_rc != last_pd_rc || omm_rc != last_omm_rc || mode != last_mode ||
+                    power_rc != last_power_rc || power.usb_power_role != last_role ||
+                    power.otg_request != last_otg || pd_rc != last_pd_rc || omm_rc != last_omm_rc || mode != last_mode ||
                     std::strcmp(stage, last_stage) != 0 || st != last_status;
                 delay = sampling.NextSeconds(changed);
                 if (changed || sec - last_write >= 900) {
@@ -376,15 +386,18 @@ namespace ams::mitm::applet::usbdp {
                     last_charger = chg;
                     last_status = st;
                     last_psm_rc = psm_rc;
+                    last_power_rc = power_rc;
+                    last_role = power.usb_power_role;
+                    last_otg = power.otg_request;
                     last_pd_rc = pd_rc;
                     last_omm_rc = omm_rc;
                     last_mode = mode;
                     last_stage = stage;
-                    char line[384];
+                    char line[448];
                     const int len = std::snprintf(
                         line, sizeof(line),
                         "live[+%llus]: charger=%d psm_rc=0x%x pd_ok=%d pd_stage=%s pd_rc=0x%x flags=0x%08x "
-                        "(connected=%u dp=%u dr=%u src=%u bit9=%u devtype=%u) pdo=0x%08x rdo=0x%08x vid=0x%04x pid=0x%04x omm_mode=%u omm_rc=0x%x stage=%s\n",
+                        "(connected=%u dp=%u dr=%u src=%u bit9=%u devtype=%u) pdo=0x%08x rdo=0x%08x vid=0x%04x pid=0x%04x omm_mode=%u omm_rc=0x%x ptm_rc=0x%x ptm_role=%u otg_request=%u stage=%s\n",
                         static_cast<unsigned long long>(sec), static_cast<int>(chg), psm_rc, pd_ok ? 1 : 0, stage, pd_rc,
                         st.flags,
                         st.flags & 1u,
@@ -394,6 +407,7 @@ namespace ams::mitm::applet::usbdp {
                         (st.flags >> 9) & 1u,
                         (st.flags >> 17) & 0xFu,
                         st.current_pdo, st.current_rdo, st.vid, st.pid, static_cast<unsigned>(mode), omm_rc,
+                        power_rc, power.usb_power_role, static_cast<unsigned>(power.otg_request),
                         sft::dp::Name(observed));
                     if (len > 0 && static_cast<size_t>(len) < sizeof(line)) {
                         static_cast<void>(AppendFs(DiagLogPath, line, static_cast<size_t>(len)));

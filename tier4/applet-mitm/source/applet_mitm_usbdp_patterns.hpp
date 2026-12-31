@@ -50,7 +50,7 @@ namespace ams::mitm::applet::usbdp {
 
     struct PatternData {
         constexpr PatternData(const char *s) { Str2Hex(s, data, size); }
-        uint16_t data[160]{};
+        uint16_t data[220]{};
         uint8_t  size{};
     };
 
@@ -59,7 +59,7 @@ namespace ams::mitm::applet::usbdp {
         inline bool Cmp(const void *buf) const {
             return std::memcmp(data, buf, size) == 0;
         }
-        uint8_t data[148]{};
+        uint8_t data[208]{};
         uint8_t size{};
     };
 
@@ -146,11 +146,19 @@ namespace ams::mitm::applet::usbdp {
      * command error), and role UFP/DFP. Never request power or loop.
      * Original success -> 51970, other failures -> 5194c. */
     constexpr PatchData ResumeBranch{ "0x0E5D0014" };
+    /* On a fresh event 3, HOS retains the previous OTG request for any
+     * attached DFP. If that request is still active and the published source
+     * has already become a valid sink/DFP, take HOS's own cleanup at 5185c.
+     * STATUS2.OTG_INSERT must be clear. STATUS1 & 0xf7fb must be 0x4680.
+     * No change while sourcing. See test/usbdp_resume.s. */
+    constexpr PatchData ReattachBranch{ "0xA0AC0B54" };
     constexpr PatchData HpdCode{
         "0x28051633F800003409091E123F21007181000054A92A6479297D075328011733C0035FD6"
         "1F010072C107F4541F0117726006F454692242793FF915710006F454490880529402092A2DA0FF17"
         "40000036F2A2FF17094A8252696A6938A901003568226479699F9E520901090A0A908852"
         "3F010A6BE100005409250853290500513F05007168000054E00313AAABA2FF17D9A2FF17"
+        "693A40B93F0100726054F4543F011C722054F454692664793F011372C153"
+        "F454692264796AFF9E5229010A0A0AD088523F010A6BE051F45497A2FF17"
     };
     constexpr PatchData HpdStatusCall{ "0x655C0094" }; /* BL 0x68d58 from 0x51bc4 */
     constexpr PatchData HpdNoticeBranch{ "0xCB5F0014" }; /* B 0x68d7c from 0x50e50 */
@@ -253,7 +261,9 @@ namespace ams::mitm::applet::usbdp {
           "000000000000000000000000000000000000000000000000"
           "00000000000000000000000000000000000000000000000000000000"
           "000000000000000000000000000000000000000000000000000000000000000000000000"
-          "000000000000000000000000000000000000000000000000000000000000000000000000", 12, 0,
+          "000000000000000000000000000000000000000000000000000000000000000000000000"
+          "000000000000000000000000000000000000000000000000000000000000"
+          "000000000000000000000000000000000000000000000000000000000000", 12, 0,
           [](uint32_t inst) { return inst == 0; }, FixedPatch<HpdCode>, FixedPatchApplied<HpdCode>, Fw22_0_0, Fw22_0_0, 0x68d58 },
         { "22.0.0 dock_ready_from_hpd", PatchToggle::MonitorCompat,
           "0x880240B928051633880200B9", 4, 0,
@@ -265,6 +275,11 @@ namespace ams::mitm::applet::usbdp {
           "0x6E07009400FF0736E00313AA2F110094", 4, 0,
           [](uint32_t inst) { return inst == 0x3607ff00; },
           FixedPatch<ResumeBranch>, FixedPatchApplied<ResumeBranch>, Fw22_0_0, Fw22_0_0, 0x5196c },
+        { "22.0.0 cleanup_stale_source_on_sink_reattach", PatchToggle::MonitorCompat,
+          "0x08414939894482526902098B7FEA01791F0500717FDA03397F823A397F8A00F97F1A01B93F0100F93F2100397F7E10A9"
+          "C101005468226479080919121F010A7140010054E00313AAE1031F2AE2031F2A52FDFF97E00313AA44080094030000149F3A0071410900546822647948063836E00313AAE8066037", 0x40, 0,
+          [](uint32_t inst) { return inst == 0x54000140; },
+          FixedPatch<ReattachBranch>, FixedPatchApplied<ReattachBranch>, Fw22_0_0, Fw22_0_0, 0x51858 },
     };
 
     /* Sampled HOS state. TV mode alone cannot confirm a visible image. */

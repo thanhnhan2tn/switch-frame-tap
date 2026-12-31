@@ -56,6 +56,23 @@ mov w0,#0
 ret
 .space {0x68da4-0x54aa0-20}
 {raw(0x68da4,0x68dec)}
+
+// Run the actual event-3 DFP gate. Return 1 on the native cleanup path.
+.globl _{name}_reattach
+_{name}_reattach:
+stp x19,x30,[sp,#-16]!
+mov x19,x0
+add x8,x0,#1,lsl #12
+{raw(0x51818,0x5185c)}
+mov w0,#1
+b {name}_return
+.space {0x51880-0x5185c-8}
+mov w0,#0
+{name}_return:
+ldp x19,x30,[sp],#16
+ret
+.space {0x68dec-0x51880-12}
+{raw(0x68dec,0x68e28)}
 '''
 
 PATCHER = r"""
@@ -69,7 +86,7 @@ int main(int argc,char **argv) {
     assert(argc==2);
     std::ifstream in(argv[1],std::ios::binary);
     std::vector<uint8_t> text{std::istreambuf_iterator<char>(in),{}};
-    for (int i : {9,12}) {
+    for (int i : {9,12,13}) {
         auto &r=kUsbRules[i];
         size_t offset=0;
         PatchData bytes{"0x"};
@@ -85,6 +102,7 @@ CASES = r"""
 #include <cassert>
 #include <cstring>
 extern "C" int before(void*,int,int),after(void*,int,int);
+extern "C" int before_reattach(void*), after_reattach(void*);
 int main(){
 for(int status=0;status<65536;status++)for(int pending=0;pending<2;pending++){
   unsigned char ctx[0x1260]{};
@@ -98,6 +116,26 @@ for(int status=0;status<65536;status++)for(int pending=0;pending<2;pending++){
   assert(was==((status&0x1400)==0x1400));
   assert(now==((ready&&!pending)?2:was));
 }
+unsigned changes = 0;
+alignas(16) unsigned char usb[0x1260]{};
+for(unsigned prior=0;prior<4;prior++) for(int otg=0;otg<2;otg++)
+for(int pending=0;pending<2;pending++) for(unsigned status=0;status<65536;status++){
+    const unsigned flags = (prior & 1 ? 1 : 0) | (prior & 2 ? 0x10 : 0);
+    const unsigned registers = status | (otg ? 0x20000000 : 0);
+    memcpy(usb + 0x38, &flags, 4);
+    memcpy(usb + 0x1210, &registers, 4);
+    usb[0x1250] = pending;
+    const int original = before_reattach(usb);
+    const int patched = after_reattach(usb);
+    const bool attached_dfp = (status & 0x380) == 0x280;
+    const bool confirmed_sink = (status & 0x400) && (status & 0x4000)
+        && !(status & (3 | 8 | 112 | 4096 | 8192 | 32768));
+    assert(original == (pending && !attached_dfp));
+    assert(patched == (original || (pending && attached_dfp && confirmed_sink && prior==3 && !otg)));
+    if (original != patched) ++changes;
+}
+assert(changes == 4);
+puts("1048576 event-3 states passed, 4 confirmed sink transitions changed");
 puts("131072 HOS before/after paths passed (mock PTM and I2C)");
 }
 """

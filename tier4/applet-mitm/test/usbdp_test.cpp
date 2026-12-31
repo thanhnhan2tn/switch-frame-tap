@@ -48,13 +48,13 @@ int main() {
             if (dp::VersionMatches(dp::Fw22_0_0, rule.min_fw, rule.max_fw) &&
                 dp::RuleEnabled(rule.toggle, dp::Fw22_0_0, cfg)) { ++enabled; }
         }
-        Check(enabled == (prefer_c ? 10u : 8u), "HOS 22.0.0 keeps HPD handling and direct monitor compatibility with either pin setting");
+        Check(enabled == (prefer_c ? 11u : 9u), "HOS 22.0.0 keeps HPD handling and direct monitor compatibility with either pin setting");
     }
     Check(!dp::RuleEnabled(dp::PatchToggle::LegacyDockReady, dp::Fw22_0_0, cfg),
           "HOS 22.0.0 must not report DockReady before HPD");
     Check(dp::RuleEnabled(dp::PatchToggle::LegacyDockReady, fw_20_1, cfg),
           "older firmware retains its existing readiness rule");
-    static_assert(dp::HpdCode.size == 148 && dp::kUsbRules[9].pattern.size == 160);
+    static_assert(dp::HpdCode.size == 208 && dp::kUsbRules[9].pattern.size == 220);
     const auto &resume = dp::kUsbRules[12];
     Check(!dp::VersionMatches(dp::MakeHosVersion(22,0,1), resume.min_fw, resume.max_fw),
           "sink resume is specific to the verified firmware");
