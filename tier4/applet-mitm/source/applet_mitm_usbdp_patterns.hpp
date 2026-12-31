@@ -266,8 +266,21 @@ namespace ams::mitm::applet::usbdp {
           FixedPatch<ResumeBranch>, FixedPatchApplied<ResumeBranch>, Fw22_0_0, Fw22_0_0, 0x5196c },
     };
 
+    /* Sampled HOS state. TV mode alone cannot confirm a visible image. */
+    constexpr const char *ConnectionStage(bool pd_ok, uint32_t flags, bool omm_ok, uint8_t mode) {
+        if (!pd_ok) { return "pd_unavailable"; }
+        if (!(flags & 1)) { return "detached"; }
+        if (flags & 0x10) { return "source"; }
+        if ((flags & 0xc) != 8) { return "sink_wait_dfp"; }
+        if (!(flags & 0x100)) { return "sink_wait_dp"; }
+        if (!(flags & 0x200)) { return "dp_wait_ready"; }
+        if (!omm_ok || mode > 1) { return "mode_unknown"; }
+        return mode == 1 ? "tv_mode" : "ready_wait_tv";
+    }
+
     constexpr bool RuleEnabled(PatchToggle toggle, uint32_t fw, const Config &cfg) {
-        if (!cfg.dp_monitor) { return false; }
+        /* Never fall back to the legacy synthetic ready bit after an OS update. */
+        if (!cfg.dp_monitor || fw > Fw22_0_0) { return false; }
         switch (toggle) {
             case PatchToggle::NoLaneDowngrade:     return cfg.no_lane_downgrade;
             case PatchToggle::NoBwDowngrade:       return cfg.no_bw_downgrade;

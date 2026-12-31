@@ -125,7 +125,7 @@ namespace ams::mitm::applet::usbdp {
 
                 /* Pre-compute total CodeStatic RX size so ams::fs::CreateFile allocates exact size. */
                 u64 total_rx_size = 0;
-                {
+                if (dump_code) {
                     MemoryInfo mi{};
                     u32 pi = 0;
                     u64 addr = 0;
@@ -166,7 +166,7 @@ namespace ams::mitm::applet::usbdp {
                 bool scan_ok = true;
 
                 for (;;) {
-                    if (R_FAILED(::svcQueryDebugProcessMemory(&mi, &pi, dbg, addr))) { break; }
+                    if (R_FAILED(::svcQueryDebugProcessMemory(&mi, &pi, dbg, addr))) { scan_ok = false; break; }
                     addr = mi.addr + mi.size;
                     if (addr == 0) { break; }
 
@@ -356,7 +356,7 @@ namespace ams::mitm::applet::usbdp {
                     const int len = std::snprintf(
                         line, sizeof(line),
                         "live[+%ds]: charger=%d psm_rc=0x%x pd_ok=%d pd_stage=%s pd_rc=0x%x flags=0x%08x "
-                        "(connected=%u dp=%u dr=%u src=%u bit9=%u devtype=%u) pdo=0x%08x rdo=0x%08x vid=0x%04x pid=0x%04x omm_mode=%u omm_rc=0x%x\n",
+                        "(connected=%u dp=%u dr=%u src=%u bit9=%u devtype=%u) pdo=0x%08x rdo=0x%08x vid=0x%04x pid=0x%04x omm_mode=%u omm_rc=0x%x stage=%s\n",
                         sec + 2, static_cast<int>(chg), psm_rc, pd_ok ? 1 : 0, stage, pd_rc,
                         st.flags,
                         st.flags & 1u,
@@ -365,7 +365,8 @@ namespace ams::mitm::applet::usbdp {
                         (st.flags >> 4) & 1u,
                         (st.flags >> 9) & 1u,
                         (st.flags >> 17) & 0xFu,
-                        st.current_pdo, st.current_rdo, st.vid, st.pid, static_cast<unsigned>(mode), omm_rc);
+                        st.current_pdo, st.current_rdo, st.vid, st.pid, static_cast<unsigned>(mode), omm_rc,
+                        ConnectionStage(pd_ok, st.flags, R_SUCCEEDED(omm_rc), mode));
                     if (len > 0 && static_cast<size_t>(len) < sizeof(line)) {
                         static_cast<void>(AppendFs(DiagLogPath, line, static_cast<size_t>(len)));
                     }
@@ -420,11 +421,17 @@ namespace ams::mitm::applet::usbdp {
         uint64_t usb_code_base = 0;
         uint64_t usb_code_size = 0;
 
-        const bool nv_ok  = ApplyRulesToProcess(TidNvServices, "nvservices", fw_ver, cfg,
+        const bool allow_patches = cfg.dp_monitor && fw_ver <= Fw22_0_0;
+        const bool nv_ok  = allow_patches && ApplyRulesToProcess(TidNvServices, "nvservices", fw_ver, cfg,
                                                 kNvServicesRules, nv_res, false, nullptr, nullptr);
-        const bool usb_ok = ApplyRulesToProcess(TidUsb, "usb", fw_ver, cfg,
+        const bool usb_ok = (allow_patches || cfg.diag_dump) && ApplyRulesToProcess(TidUsb, "usb", fw_ver, cfg,
                                                 kUsbRules, usb_res, cfg.diag_dump,
                                                 &usb_code_base, &usb_code_size);
+
+        if (!allow_patches) {
+            std::fill_n(nv_res, std::size(nv_res), PatchResult::Disabled);
+            std::fill_n(usb_res, std::size(usb_res), PatchResult::Disabled);
+        }
 
         PsmChargerType charger = PsmChargerType_Unconnected;
         u32 battery_pct = 0;
@@ -445,6 +452,10 @@ namespace ams::mitm::applet::usbdp {
         char line[256];
         auto append = [&](const char *s) { report.append(s); };
         append("[switch-frame-tap Direct USB-C DP Diagnostics]\n");
+        if (cfg.dp_monitor && !allow_patches) {
+            append("patch_policy = unsupported firmware, diagnostics only\n");
+            LogLine("usbdp: newer firmware, skipping all display patches");
+        }
         std::snprintf(line, sizeof(line), "hos_version = %u.%u.%u\n", HOSVER_MAJOR(hv), HOSVER_MINOR(hv), HOSVER_MICRO(hv)); append(line);
         std::snprintf(line, sizeof(line), "dp_monitor = %d\n", cfg.dp_monitor ? 1 : 0); append(line);
         std::snprintf(line, sizeof(line), "psm_ok = %d\n", psm_ok ? 1 : 0); append(line);

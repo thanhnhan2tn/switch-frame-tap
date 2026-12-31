@@ -91,7 +91,7 @@ namespace ams::mitm::applet::armfile {
      *   audio             = 1 | 0 (default 1)        -> audio    (v0.3: game audio from grc:d)
      *   usb_mode          = viewer | webcam          -> uvc      (v0.4: a UVC camera, read at boot)
      *   encoder_test      = 1                        -> nvab     (v0.6: the bitrate experiment; not in the manager)
-     *   connection        = usb | webcam | network   -> usb / usb uvc / net (v0.7: one at a time, read at
+     *   connection        = usb | webcam | network | dp-monitor -> usb / usb uvc / net / dpmon (v0.7: one at a time, read at
      *                                                  boot; network leaves USB alone entirely)
      *                       | webcam-any             -> usb uvc uvcraw (v0.7.7: uncompressed NV12, any camera app)
      *   (usb_mode = webcam and network = 1, the v0.4-v0.7 test keys, still mean webcam / network)
@@ -237,7 +237,7 @@ namespace ams::mitm::applet::armfile {
         char volbuf[24] = "";
         if (volume != 100) { std::snprintf(volbuf, sizeof(volbuf), " streamvol=%u", volume); }
         /* one transport: "usb" (the viewer or, with uvc, the webcam), "net", or "dpmon" (leaves usb:ds untouched for direct USB-C DP) */
-        const char *transport = dpmon ? "dpmon" : (net ? "net" : "usb");
+        const char *transport = net ? "net" : "usb";
         char dpbuf[64] = "";
         if (dpmon || dpdump) {
             std::snprintf(dpbuf, sizeof(dpbuf), "%s%s%s%s%s",
@@ -246,6 +246,13 @@ namespace ams::mitm::applet::armfile {
                           (dpmon && !dpnolane) ? " nodpnolane" : "",
                           (dpmon && dpfullrp) ? " dpfullrp" : "",
                           dpdump ? " dpdump" : "");
+        }
+        /* DP carries video directly. Starting the live capture worker also
+         * arms NVENC even when neither viewer transport is available. */
+        if (dpmon) {
+            const int w = std::snprintf(out, cap, "dpmon%s%s%s%s", dpbuf, shotbuf,
+                                        nohb ? " nohb" : "", hbdocked ? " hbdocked" : "");
+            return (w < 0 || static_cast<size_t>(w) >= cap) ? 0 : static_cast<size_t>(w);
         }
         const int w = std::snprintf(out, cap, "vic exec dbg %s live nvqp=%u nvgop=%u wait=%u%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
                                     transport, qp, gop, wait, cap720 ? " cap720" : "", anyfw ? " anyfw" : "", shotbuf, audio ? " audio" : "",

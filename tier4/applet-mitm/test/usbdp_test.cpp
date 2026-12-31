@@ -7,6 +7,7 @@
 #include "applet_mitm_usbdp_patterns.hpp"
 #include "applet_mitm_armfile.hpp"
 #include <cstdio>
+#include <initializer_list>
 #include <cstring>
 
 namespace dp = ams::mitm::applet::usbdp;
@@ -66,6 +67,27 @@ int main() {
     original[5] ^= 1;
     Check(dp::MatchRuleInBuffer(resume, original, sizeof(original), &branch, &data) ==
           dp::PatchResult::NotFound, "reject changed native exit branch");
+    cfg.force_dp_mode_c = cfg.force_full_render_pass = true;
+    for (const auto &rule : dp::kUsbRules) {
+        Check(!dp::RuleEnabled(rule.toggle, dp::MakeHosVersion(22,0,1), cfg), "unknown USB revision");
+    }
+    for (const auto &rule : dp::kNvServicesRules) {
+        Check(!dp::RuleEnabled(rule.toggle, dp::MakeHosVersion(23,0,0), cfg), "unknown nvservices revision");
+    }
+    auto stage = [](unsigned flags, const char *expected, unsigned mode=0, bool omm=true, bool pd=true) {
+        Check(std::strcmp(dp::ConnectionStage(pd, flags, omm, mode), expected) == 0, expected);
+    };
+    stage(0, "pd_unavailable", 0, false, false);
+    stage(0, "detached");
+    stage(0x3b, "source");
+    stage(0x31b, "source", 1);
+    stage(5, "sink_wait_dfp");
+    stage(9, "sink_wait_dp");
+    stage(0x2010b, "dp_wait_ready");
+    stage(0x2030b, "mode_unknown", 0, false);
+    stage(0x2030b, "mode_unknown", 255);
+    stage(0x2030b, "ready_wait_tv");
+    stage(0x2030b, "tv_mode", 1);
     cfg.dp_monitor = false;
     cfg.diag_dump = true;
     Check(!dp::RuleEnabled(dp::PatchToggle::MonitorCompat, dp::Fw22_0_0, cfg),
@@ -184,6 +206,19 @@ int main() {
         Check(af::Contains(out, n, "dpdump"), "dp_diag_dump=1 emits dpdump");
     }
 
+    {
+        const char *ini = "connection = dp-monitor\nnetwork = 1\nhome_menu = 1\naudio = 1\n"
+                          "screen_off = 1\nviewer_input = 1\nscreenshot = 1\ndp_force_mode_c = 0\n"
+                          "dp_no_lane_downgrade = 0\ndp_no_bw_downgrade = 0\ndp_force_full_render_pass = 1\ndp_diag_dump = 1\n";
+        char out[512]{};
+        const auto n = af::BuildReleaseArm(ini, std::strlen(ini), out, sizeof(out));
+        Check(n && !af::BuildReleaseArm(ini, std::strlen(ini), out, 4), "reject truncated DP profile");
+        af::BuildReleaseArm(ini, std::strlen(ini), out, sizeof(out));
+        for (auto key : {"dpmon","shot","nodpmodc","nodpnobw","nodpnolane","dpfullrp","dpdump"})
+            Check(af::Contains(out,n,key), key);
+        for (auto key : {"vic","exec","dbg","live","usb","net","audio","homemenu","screenoff","vinput"})
+            Check(!af::Contains(out,n,key), key);
+    }
     if (g_fail == 0) {
         std::printf("usbdp_test: ALL PASS\n");
         return 0;

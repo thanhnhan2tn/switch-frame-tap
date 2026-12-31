@@ -28,6 +28,9 @@ run "concurrent audout PCM mixing, bounds and sample clock" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/audio_mix_test.cpp -o $tmp/audio_mix_test && $tmp/audio_mix_test"
 run "arm-file parser (whole tokens, numbers)" \
     bash -c "g++ -std=c++20 -Itier4/applet-mitm/source tier4/applet-mitm/test/armfile_test.cpp -o $tmp/armfile_test && $tmp/armfile_test"
+run "USB-C DP monitor profile, firmware gating, status and patterns" \
+    bash -c "g++ -std=c++20 -Itier4/applet-mitm/source tier4/applet-mitm/test/usbdp_test.cpp -o $tmp/usbdp_test && $tmp/usbdp_test"
+run "USB-C DP log sessions and incomplete observations" python3 tools/usbdp_report.py --selftest
 run "audout sample allocation bounds; unused descriptor fields" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/audout_buffer_test.cpp -o $tmp/audout_buffer_test && $tmp/audout_buffer_test"
 run "keyframe spacing over USB / network (usb_keyframe_interval)" \
