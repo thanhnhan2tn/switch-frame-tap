@@ -47,6 +47,7 @@
         "audout:u",
         "psm",
         "set:sys",
+        "omm",
         "usb:pd"
     ],
     "service_host": [

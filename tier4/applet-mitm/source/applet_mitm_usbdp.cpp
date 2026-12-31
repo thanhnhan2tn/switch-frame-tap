@@ -1,6 +1,7 @@
 #include "applet_mitm_usbdp.hpp"
 #include "applet_mitm_usbdp_patterns.hpp"
 #include "applet_mitm_log.hpp"
+#include "applet_mitm_sm.hpp"
 #include <stratosphere.hpp>
 #include <switch.h>
 #include <algorithm>
@@ -15,7 +16,7 @@ namespace ams::mitm::applet::usbdp {
     namespace {
 
         constexpr size_t ReadChunkSize = 0x1000;
-        constexpr size_t OverlapSize   = 0x4F;
+        constexpr size_t OverlapSize   = 0x9F;
         alignas(0x10) constinit uint8_t g_scan_buf[ReadChunkSize + OverlapSize] = {};
 
         constexpr const char *CfgDir       = "sdmc:/config/switch-frame-tap";
@@ -35,14 +36,59 @@ namespace ams::mitm::applet::usbdp {
             return R_SUCCEEDED(rc);
         }
 
-        bool RuleEnabled(PatchToggle t, const Config &cfg) {
-            switch (t) {
-                case PatchToggle::NoLaneDowngrade:     return cfg.no_lane_downgrade;
-                case PatchToggle::NoBwDowngrade:       return cfg.no_bw_downgrade;
-                case PatchToggle::ForceDpModeC:        return cfg.force_dp_mode_c;
-                case PatchToggle::ForceFullRenderPass: return cfg.force_full_render_pass;
+        struct PendingPatch {
+            u64 address = 0;
+            PatchData replacement{ "0x" };
+            PatchData original{ "0x" };
+        };
+
+        template<size_t N>
+        void WritePatches(Handle dbg, const PatchRule (&rules)[N], PatchResult (&results)[N],
+                          const PendingPatch (&pending)[N], bool require_complete, bool scan_ok) {
+            if (require_complete) {
+                for (size_t r = 0; r < N; ++r) {
+                    scan_ok &= results[r] != PatchResult::Ambiguous &&
+                               (results[r] != PatchResult::NotFound || pending[r].address != 0);
+                }
+                if (!scan_ok) {
+                    for (size_t r = 0; r < N; ++r) {
+                        if (results[r] == PatchResult::NotFound && pending[r].address != 0) {
+                            results[r] = PatchResult::Aborted;
+                        }
+                    }
+                    return;
+                }
             }
-            return false;
+
+            for (size_t r = 0; r < N; ++r) {
+                if (results[r] != PatchResult::NotFound || pending[r].address == 0) { continue; }
+                const auto &patch = pending[r];
+                if (R_SUCCEEDED(::svcWriteDebugProcessMemory(dbg, patch.replacement.data,
+                                                              patch.address, patch.replacement.size))) {
+                    results[r] = PatchResult::PatchedBySft;
+                    continue;
+                }
+                results[r] = PatchResult::FailedWrite;
+                if (!require_complete) { continue; }
+
+                /* Roll back the USB set in reverse order so dependent branches are removed first. */
+                for (size_t undo = r + 1; undo > 0; --undo) {
+                    const size_t index = undo - 1;
+                    if (results[index] != PatchResult::PatchedBySft && index != r) { continue; }
+                    const auto &saved = pending[index];
+                    if (R_FAILED(::svcWriteDebugProcessMemory(dbg, saved.original.data,
+                                                              saved.address, saved.original.size))) {
+                        results[index] = PatchResult::FailedWrite;
+                        LogLine("usbdp: rollback failed for %s", rules[index].name);
+                    } else if (index != r) {
+                        results[index] = PatchResult::Aborted;
+                    }
+                }
+                for (size_t index = r + 1; index < N; ++index) {
+                    if (results[index] == PatchResult::NotFound) { results[index] = PatchResult::Aborted; }
+                }
+                return;
+            }
         }
 
         template<size_t N>
@@ -51,7 +97,7 @@ namespace ams::mitm::applet::usbdp {
                                  PatchResult (&results)[N], bool dump_code,
                                  uint64_t *out_code_base, uint64_t *out_code_size) {
             for (size_t r = 0; r < N; ++r) {
-                if (!RuleEnabled(rules[r].toggle, cfg)) {
+                if (!RuleEnabled(rules[r].toggle, fw_ver, cfg)) {
                     results[r] = PatchResult::Disabled;
                 } else if (!VersionMatches(fw_ver, rules[r].min_fw, rules[r].max_fw)) {
                     results[r] = PatchResult::Skipped;
@@ -111,7 +157,13 @@ namespace ams::mitm::applet::usbdp {
                 MemoryInfo mi{};
                 u32 pi = 0;
                 u64 addr = 0;
+                u64 code_base = 0;
                 s64 dump_off = 0;
+                /* Boot-only, serialized. Keep rollback buffers off the 16 KiB stack. */
+                static PendingPatch pending[N]{};
+                for (auto &entry : pending) { entry = {}; }
+                const bool require_complete = tid == TidUsb && fw_ver == Fw22_0_0;
+                bool scan_ok = true;
 
                 for (;;) {
                     if (R_FAILED(::svcQueryDebugProcessMemory(&mi, &pi, dbg, addr))) { break; }
@@ -123,58 +175,63 @@ namespace ams::mitm::applet::usbdp {
                                             ((mi.type & 0xFF) == MemType_CodeStatic);
                     if (!is_code_rx) { continue; }
 
+                    if (code_base == 0) { code_base = mi.addr; }
                     if (out_code_base != nullptr && *out_code_base == 0) { *out_code_base = mi.addr; }
                     if (out_code_size != nullptr) { *out_code_size += mi.size; }
 
-                    std::memset(g_scan_buf, 0, sizeof(g_scan_buf));
-                    for (u64 sz = 0; sz < mi.size; sz += (ReadChunkSize - OverlapSize)) {
-                        const u64 actual = std::min<u64>(ReadChunkSize, mi.size - sz);
-                        if (R_FAILED(::svcReadDebugProcessMemory(g_scan_buf + OverlapSize, dbg, mi.addr + sz, actual))) {
+                    for (u64 offset = 0; offset < mi.size; offset += ReadChunkSize) {
+                        const size_t actual = std::min<u64>(ReadChunkSize, mi.size - offset);
+                        const size_t window = std::min<u64>(sizeof(g_scan_buf), mi.size - offset);
+                        if (R_FAILED(::svcReadDebugProcessMemory(g_scan_buf, dbg, mi.addr + offset, window))) {
+                            scan_ok = false;
                             break;
                         }
 
                         if (dump_open) {
-                            const u64 write_off = (sz == 0) ? 0 : OverlapSize;
-                            const u64 write_len = (actual > write_off) ? (actual - write_off) : 0;
-                            if (write_len > 0) {
-                                static_cast<void>(fs::WriteFile(dump_fh, dump_off,
-                                                                g_scan_buf + OverlapSize + write_off,
-                                                                static_cast<size_t>(write_len),
-                                                                fs::WriteOption::None));
-                                dump_off += static_cast<s64>(write_len);
-                            }
+                            static_cast<void>(fs::WriteFile(dump_fh, dump_off, g_scan_buf, actual,
+                                                            fs::WriteOption::None));
+                            dump_off += static_cast<s64>(actual);
                         }
-
-                        const size_t window_len = static_cast<size_t>(actual) + OverlapSize;
-                        const u64 window_base   = (mi.addr + sz) - OverlapSize;
 
                         for (size_t r = 0; r < N; ++r) {
-                            if (results[r] != PatchResult::NotFound) { continue; }
-                            size_t rel_off = 0;
-                            PatchData pd{ "0x00" };
-                            const PatchResult m = MatchRuleInBuffer(rules[r], g_scan_buf, window_len, &rel_off, &pd);
-                            if (m == PatchResult::PatchedBySft) {
-                                const u64 target = window_base + rel_off;
-                                if (R_SUCCEEDED(::svcWriteDebugProcessMemory(dbg, pd.data, target, pd.size))) {
-                                    results[r] = PatchResult::PatchedBySft;
-                                } else {
-                                    results[r] = PatchResult::FailedWrite;
-                                }
-                            } else if (m == PatchResult::PatchedAlready) {
-                                results[r] = PatchResult::PatchedAlready;
+                            if (results[r] != PatchResult::NotFound && results[r] != PatchResult::PatchedAlready) {
+                                continue;
                             }
-                        }
-
-                        if (actual >= OverlapSize) {
-                            std::memcpy(g_scan_buf, g_scan_buf + ReadChunkSize, OverlapSize);
-                            std::memset(g_scan_buf + OverlapSize, 0, ReadChunkSize);
-                        } else {
-                            const u64 keep = std::min<u64>(OverlapSize, actual);
-                            std::memcpy(g_scan_buf, g_scan_buf + ReadChunkSize + (actual - keep), static_cast<size_t>(keep));
-                            std::memset(g_scan_buf + keep, 0, sizeof(g_scan_buf) - static_cast<size_t>(keep));
+                            auto &target = pending[r];
+                            if (!require_complete && target.address != 0) { continue; }
+                            for (size_t start = 0; start < actual;) {
+                                size_t relative_patch = 0;
+                                PatchData bytes{ "0x" };
+                                const auto match = MatchRuleInBuffer(rules[r], g_scan_buf + start,
+                                                                     window - start, &relative_patch, &bytes);
+                                if (match == PatchResult::NotFound) { break; }
+                                const size_t patch_offset = start + relative_patch;
+                                const auto signature_offset = static_cast<s64>(patch_offset) -
+                                                              rules[r].inst_offset - rules[r].patch_offset;
+                                if (signature_offset >= static_cast<s64>(actual)) { break; }
+                                if (target.address != 0) {
+                                    results[r] = PatchResult::Ambiguous;
+                                    break;
+                                }
+                                const u64 address = mi.addr + offset + patch_offset;
+                                const auto expected = rules[r].expected_text_offset;
+                                if (expected != UINT32_MAX && address - code_base != expected) {
+                                    results[r] = PatchResult::Ambiguous;
+                                    break;
+                                }
+                                target.address = address;
+                                target.replacement = bytes;
+                                target.original.size = bytes.size;
+                                std::memcpy(target.original.data, g_scan_buf + patch_offset, bytes.size);
+                                results[r] = match == PatchResult::PatchedAlready ? match : PatchResult::NotFound;
+                                if (!require_complete) { break; }
+                                start = static_cast<size_t>(signature_offset) + sizeof(uint32_t);
+                            }
                         }
                     }
                 }
+
+                WritePatches(dbg, rules, results, pending, require_complete, scan_ok);
 
                 if (dump_open) {
                     static_cast<void>(fs::FlushFile(dump_fh));
@@ -220,32 +277,23 @@ namespace ams::mitm::applet::usbdp {
         struct UsbPdStatus {
             u32 flags;
             u32 reserved04;
-            u32 voltage_mv;
-            u32 current_ma;
+            u32 current_pdo;
+            u32 current_rdo;
             u16 vid;
             u16 pid;
+            bool operator==(const UsbPdStatus &) const = default;
         };
         static_assert(sizeof(UsbPdStatus) == 0x14);
 
-        bool QueryUsbPdStatus(UsbPdStatus *out, ::Result *out_rc) {
-            Service mgr{};
-            ::Result rc = ::smGetService(&mgr, "usb:pd");
-            if (R_FAILED(rc)) {
-                if (out_rc) { *out_rc = rc; }
-                return false;
-            }
+        ::Result QueryUsbPdStatus(Service &mgr, UsbPdStatus *out, const char **stage) {
             Service sess{};
-            rc = serviceDispatch(&mgr, 0, .out_num_objects = 1, .out_objects = &sess);
-            ::serviceClose(&mgr);
-            if (R_FAILED(rc)) {
-                if (out_rc) { *out_rc = rc; }
-                return false;
-            }
-            std::memset(out, 0, sizeof(*out));
+            *stage = "OpenSession";
+            ::Result rc = serviceDispatch(&mgr, 0, .out_num_objects = 1, .out_objects = &sess);
+            if (R_FAILED(rc)) { return rc; }
+            *stage = "GetStatus";
             rc = serviceDispatchOut(&sess, 2, *out);
             ::serviceClose(&sess);
-            if (out_rc) { *out_rc = rc; }
-            return R_SUCCEEDED(rc);
+            return rc;
         }
 
         alignas(os::ThreadStackAlignment) constinit u8 g_pd_mon_stack[0x4000] = {};
@@ -253,38 +301,72 @@ namespace ams::mitm::applet::usbdp {
         constinit bool g_pd_mon_started = false;
 
         void PdMonitorThread(void *) {
-            int last_charger = -1;
-            u32 last_flags = 0xFFFFFFFFu;
-            ::Result last_pd_rc = 0xFFFFFFFFu;
-            for (int sec = 0; sec < 180; sec += 2) {
+            PsmChargerType last_charger = PsmChargerType_Unconnected;
+            UsbPdStatus last_status{};
+            ::Result last_psm_rc = 0;
+            ::Result last_pd_rc = 0;
+            ::Result last_omm_rc = 0;
+            u8 last_mode = 0xff;
+            const char *last_stage = "";
+            for (int sec = 0; sec < 900; sec += 2) {
                 os::SleepThread(TimeSpan::FromSeconds(2));
                 PsmChargerType chg = PsmChargerType_Unconnected;
-                if (R_SUCCEEDED(::psmInitialize())) {
-                    static_cast<void>(::psmGetChargerType(&chg));
+                Service mgr{};
+                Service omm{};
+                ::Result psm_rc = KERNELRESULT(InvalidHandle);
+                ::Result pd_rc = KERNELRESULT(InvalidHandle);
+                ::Result omm_rc = KERNELRESULT(InvalidHandle);
+                const char *stage = "smInitialize";
+                {
+                    /* The startup routine releases its sm handle before our first sample. */
+                    SmUse sm;
+                    if (sm.ok()) {
+                        psm_rc = ::psmInitialize();
+                        stage = "GetService";
+                        pd_rc = ::smGetService(&mgr, "usb:pd");
+                        omm_rc = ::smGetService(&omm, "omm");
+                    }
+                }
+                if (R_SUCCEEDED(psm_rc)) {
+                    psm_rc = ::psmGetChargerType(&chg);
                     ::psmExit();
                 }
                 UsbPdStatus st{};
-                ::Result pd_rc = 0;
-                const bool pd_ok = QueryUsbPdStatus(&st, &pd_rc);
-                const bool changed = (static_cast<int>(chg) != last_charger) ||
-                                     (pd_ok && st.flags != last_flags) ||
-                                     (!pd_ok && pd_rc != last_pd_rc);
-                if (changed) {
-                    last_charger = static_cast<int>(chg);
-                    if (pd_ok) { last_flags = st.flags; } else { last_pd_rc = pd_rc; }
-                    char line[256];
+                if (R_SUCCEEDED(pd_rc)) {
+                    pd_rc = QueryUsbPdStatus(mgr, &st, &stage);
+                    ::serviceClose(&mgr);
+                }
+                u8 mode = 0xff;
+                if (R_SUCCEEDED(omm_rc)) {
+                    omm_rc = serviceDispatchOut(&omm, 0, mode); /* GetOperationMode */
+                    ::serviceClose(&omm);
+                }
+                const bool pd_ok = R_SUCCEEDED(pd_rc);
+                if (sec == 0 || (sec + 2) % 60 == 0 || chg != last_charger || psm_rc != last_psm_rc ||
+                    pd_rc != last_pd_rc || omm_rc != last_omm_rc || mode != last_mode ||
+                    std::strcmp(stage, last_stage) != 0 || st != last_status) {
+                    last_charger = chg;
+                    last_status = st;
+                    last_psm_rc = psm_rc;
+                    last_pd_rc = pd_rc;
+                    last_omm_rc = omm_rc;
+                    last_mode = mode;
+                    last_stage = stage;
+                    char line[384];
                     const int len = std::snprintf(
                         line, sizeof(line),
-                        "live[+%ds]: charger=%d pd_ok=%d pd_rc=0x%x flags=0x%08x (dp=%u dr=%u src=%u bit9=%u devtype=%u) %umV %umA vid=0x%04x pid=0x%04x\n",
-                        sec + 2, static_cast<int>(chg), pd_ok ? 1 : 0, pd_rc,
+                        "live[+%ds]: charger=%d psm_rc=0x%x pd_ok=%d pd_stage=%s pd_rc=0x%x flags=0x%08x "
+                        "(connected=%u dp=%u dr=%u src=%u bit9=%u devtype=%u) pdo=0x%08x rdo=0x%08x vid=0x%04x pid=0x%04x omm_mode=%u omm_rc=0x%x\n",
+                        sec + 2, static_cast<int>(chg), psm_rc, pd_ok ? 1 : 0, stage, pd_rc,
                         st.flags,
+                        st.flags & 1u,
                         (st.flags >> 8) & 1u,
                         (st.flags >> 2) & 3u,
                         (st.flags >> 4) & 1u,
                         (st.flags >> 9) & 1u,
                         (st.flags >> 17) & 0xFu,
-                        st.voltage_mv, st.current_ma, st.vid, st.pid);
-                    if (len > 0) {
+                        st.current_pdo, st.current_rdo, st.vid, st.pid, static_cast<unsigned>(mode), omm_rc);
+                    if (len > 0 && static_cast<size_t>(len) < sizeof(line)) {
                         static_cast<void>(AppendFs(DiagLogPath, line, static_cast<size_t>(len)));
                     }
                     LogLine("usbdp: %s", line);

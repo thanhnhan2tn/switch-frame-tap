@@ -38,6 +38,39 @@ int main() {
     /* Expect: 7 rules matching 15.0.0+ */
     Check(usb_matches_20 == 7, "HOS 20.1.0 should match exactly 7 usb rules");
 
+    dp::Config cfg{};
+    cfg.dp_monitor = true;
+    for (int prefer_c = 0; prefer_c <= 1; ++prefer_c) {
+        cfg.force_dp_mode_c = prefer_c != 0;
+        unsigned enabled = 0;
+        for (const auto &rule : dp::kUsbRules) {
+            if (dp::VersionMatches(dp::Fw22_0_0, rule.min_fw, rule.max_fw) &&
+                dp::RuleEnabled(rule.toggle, dp::Fw22_0_0, cfg)) { ++enabled; }
+        }
+        Check(enabled == (prefer_c ? 10u : 8u), "HOS 22.0.0 keeps HPD handling and direct monitor compatibility with either pin setting");
+    }
+    Check(!dp::RuleEnabled(dp::PatchToggle::LegacyDockReady, dp::Fw22_0_0, cfg),
+          "HOS 22.0.0 must not report DockReady before HPD");
+    Check(dp::RuleEnabled(dp::PatchToggle::LegacyDockReady, fw_20_1, cfg),
+          "older firmware retains its existing readiness rule");
+    static_assert(dp::HpdCode.size == 148 && dp::kUsbRules[9].pattern.size == 160);
+    const auto &resume = dp::kUsbRules[12];
+    Check(!dp::VersionMatches(dp::MakeHosVersion(22,0,1), resume.min_fw, resume.max_fw),
+          "sink resume is specific to the verified firmware");
+    uint8_t original[]{0x6e,7,0,0x94,0,0xff,7,0x36,0xe0,3,0x13,0xaa,0x2f,0x11,0,0x94};
+    size_t branch = 0;
+    dp::PatchData data{"0x"};
+    Check(dp::MatchRuleInBuffer(resume, original, sizeof(original), &branch, &data) ==
+          dp::PatchResult::PatchedBySft && branch == 4 && data.size == 4 &&
+          resume.expected_text_offset == 0x5196c, "match native source completion only");
+    original[5] ^= 1;
+    Check(dp::MatchRuleInBuffer(resume, original, sizeof(original), &branch, &data) ==
+          dp::PatchResult::NotFound, "reject changed native exit branch");
+    cfg.dp_monitor = false;
+    cfg.diag_dump = true;
+    Check(!dp::RuleEnabled(dp::PatchToggle::MonitorCompat, dp::Fw22_0_0, cfg),
+          "diagnostic-only mode must not write USB patches");
+
     /* 2b. Verify Phase 2 usb bypass rules (bypass_dock_vid, bypass_dp_pin_d_req, bypass_dock_vdm_query) */
     {
         /* bypass_dock_vid: MOV X0, X19 | BL +0x584 | CBZ W0, +0x48 | MOV W20, W0 -> B +0x48 (12 00 00 14) */

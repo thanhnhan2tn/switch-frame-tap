@@ -9,6 +9,7 @@
  * are adapted from masagrator/sys-dock (MIT/GPL-compatible open reference).
  */
 #pragma once
+#include "applet_mitm_usbdp.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -48,7 +49,7 @@ namespace ams::mitm::applet::usbdp {
 
     struct PatternData {
         constexpr PatternData(const char *s) { Str2Hex(s, data, size); }
-        uint16_t data[60]{};
+        uint16_t data[160]{};
         uint8_t  size{};
     };
 
@@ -57,7 +58,7 @@ namespace ams::mitm::applet::usbdp {
         inline bool Cmp(const void *buf) const {
             return std::memcmp(data, buf, size) == 0;
         }
-        uint8_t data[24]{};
+        uint8_t data[148]{};
         uint8_t size{};
     };
 
@@ -68,6 +69,8 @@ namespace ams::mitm::applet::usbdp {
         PatchedAlready,
         PatchedBySft,
         FailedWrite,
+        Ambiguous,
+        Aborted,
     };
 
     inline const char *PatchResultStr(PatchResult r) {
@@ -78,6 +81,8 @@ namespace ams::mitm::applet::usbdp {
             case PatchResult::PatchedAlready: return "Patched (already)";
             case PatchResult::PatchedBySft:   return "Patched (switch-frame-tap)";
             case PatchResult::FailedWrite:    return "Failed (write error)";
+            case PatchResult::Ambiguous:      return "Unpatched (multiple matches or unexpected offset)";
+            case PatchResult::Aborted:        return "Unpatched (USB patch set incomplete)";
         }
         return "Unknown";
     }
@@ -86,6 +91,8 @@ namespace ams::mitm::applet::usbdp {
         NoLaneDowngrade,
         NoBwDowngrade,
         ForceDpModeC,
+        MonitorCompat,
+        LegacyDockReady,
         ForceFullRenderPass,
     };
 
@@ -100,6 +107,7 @@ namespace ams::mitm::applet::usbdp {
         bool (*applied)(const uint8_t *data, uint32_t inst);
         uint32_t min_fw;
         uint32_t max_fw;
+        uint32_t expected_text_offset = UINT32_MAX;
     };
 
     constexpr bool MovzCond(uint32_t inst) { return (inst >> 24) == 0x52u; }
@@ -124,6 +132,32 @@ namespace ams::mitm::applet::usbdp {
     constexpr PatchData MovW0_0Data{ "0xE0031F2A" };     /* MOV W0, WZR (already DFP is success) */
     constexpr PatchData UbfxW1W8_8_1Data{ "0x01210853" };/* UBFX W1, W8, #8, #1 (DeviceType=1 iff DP active) */
     constexpr PatchData OrrW8_0x200Data{ "0x08011732" }; /* ORR W8, W8, #0x200 (set DockReady bit 9) */
+
+    /* HOS 22.0.0 .text+0x68d58 (verified padding). Status keeps the original BFI for bits
+     * 10..11. For a generic DP sink with the console in sink/DFP, DockReady follows
+     * DP_STATUS[7] (HPD). In PublishStatus, a generic DockReady edge adds the existing
+     * cradle-state notice mask 0x42, even when the cable-connected bit did not change.
+     * Native Nintendo status and notice handling take the original branches. */
+    /* At 0x5196c a failed source attach normally exits even if the controller
+     * changed role during 0x53720. Resume once at 0x51890 with x0=x19 only
+     * after native cleanup (+1250 clear), STATUS1 & 0xf4fb == 0x4480
+     * (attached, sink switch on, VSAFE, no source paths, fault, busy or
+     * command error), and role UFP/DFP. Never request power or loop.
+     * Original success -> 51970, other failures -> 5194c. */
+    constexpr PatchData ResumeBranch{ "0x0E5D0014" };
+    constexpr PatchData HpdCode{
+        "0x28051633F800003409091E123F21007181000054A92A6479297D075328011733C0035FD6"
+        "1F010072C107F4541F0117726006F454692242793FF915710006F454490880529402092A2DA0FF17"
+        "40000036F2A2FF17094A8252696A6938A901003568226479699F9E520901090A0A908852"
+        "3F010A6BE100005409250853290500513F05007168000054E00313AAABA2FF17D9A2FF17"
+    };
+    constexpr PatchData HpdStatusCall{ "0x655C0094" }; /* BL 0x68d58 from 0x51bc4 */
+    constexpr PatchData HpdNoticeBranch{ "0xCB5F0014" }; /* B 0x68d7c from 0x50e50 */
+
+    template<const PatchData &Data>
+    constexpr PatchData FixedPatch(uint32_t) { return Data; }
+    template<const PatchData &Data>
+    bool FixedPatchApplied(const uint8_t *data, uint32_t) { return Data.Cmp(data); }
 
     constexpr PatchData Nop1Patch(uint32_t)        { return Nop1Data; }
     constexpr PatchData Nop5Patch(uint32_t)        { return Nop5Data; }
@@ -152,6 +186,7 @@ namespace ams::mitm::applet::usbdp {
     constexpr bool OrrW8_0x200Applied(const uint8_t *d, uint32_t i)  { return OrrW8_0x200Patch(i).Cmp(d); }
 
     constexpr uint64_t TidNvServices = 0x0100000000000019ull;
+    constexpr uint32_t Fw22_0_0 = MakeHosVersion(22, 0, 0);
     constexpr uint64_t TidUsb        = 0x0100000000000006ull;
 
     /* nvservices (0100000000000019): unlock OLED DP bandwidth & lane count */
@@ -194,25 +229,55 @@ namespace ams::mitm::applet::usbdp {
         { "11.0.0-11.0.1 force_dp_mode_c", PatchToggle::ForceDpModeC,
           "0x1F010E72C8808052C9008152", 8, 0,
           MovzCond, MovW9_0x406Patch, MovW9_0x406Applied, MakeHosVersion(11,0,0), MakeHosVersion(11,0,1) },
-        { "15.0.0+ bypass_dock_vid", PatchToggle::ForceDpModeC,
+        { "15.0.0+ bypass_dock_vid", PatchToggle::MonitorCompat,
           "0xE00313AA....40020034F403002A", 8, 0,
           CbzCond, B_Plus0x48Patch, B_Plus0x48Applied, MakeHosVersion(15,0,0), FwVerAny },
         { "15.0.0+ bypass_dp_pin_d_req", PatchToggle::ForceDpModeC,
           "0xA81B40B9E8009837C0108452", 4, 0,
           TbnzCond, B_Plus0x1CPatch, B_Plus0x1CApplied, MakeHosVersion(15,0,0), FwVerAny },
-        { "15.0.0+ bypass_dock_vdm_query", PatchToggle::ForceDpModeC,
+        { "15.0.0+ bypass_dock_vdm_query", PatchToggle::MonitorCompat,
           "0x2800805268D60339E00313AA....E0000036", 12, 0,
           BlCond, MovW0_1Patch, MovW0_1Applied, MakeHosVersion(15,0,0), FwVerAny },
-        { "15.0.0+ bypass_dr_swap_already_dfp", PatchToggle::ForceDpModeC,
+        { "15.0.0+ bypass_dr_swap_already_dfp", PatchToggle::MonitorCompat,
           "0x68226479080518121F010871C100005400001811", 16, 0,
           AddImmCond, MovW0_0Patch, MovW0_0Applied, MakeHosVersion(15,0,0), FwVerAny },
-        { "15.0.0+ spoof_dock_on_dp_active", PatchToggle::ForceDpModeC,
+        { "15.0.0+ spoof_dock_on_dp_active", PatchToggle::MonitorCompat,
           "0xE1031F2A38008052E9BF9F5229FCBF72", 0, 0,
           MovRegCond, UbfxW1W8_8_1Patch, UbfxW1W8_8_1Applied, MakeHosVersion(15,0,0), FwVerAny },
-        { "15.0.0+ spoof_dock_ready_bit9", PatchToggle::ForceDpModeC,
+        { "15.0.0+ spoof_dock_ready_bit9", PatchToggle::LegacyDockReady,
           "0x880240B928051633880200B9", 4, 0,
           BfiCond, OrrW8_0x200Patch, OrrW8_0x200Applied, MakeHosVersion(15,0,0), FwVerAny },
+        { "22.0.0 hpd_status_code", PatchToggle::MonitorCompat,
+          "0x28441BD5C0035FD600000000000000000000000000000000000000000000000000000000"
+          "000000000000000000000000000000000000000000000000"
+          "00000000000000000000000000000000000000000000000000000000"
+          "000000000000000000000000000000000000000000000000000000000000000000000000"
+          "000000000000000000000000000000000000000000000000000000000000000000000000", 12, 0,
+          [](uint32_t inst) { return inst == 0; }, FixedPatch<HpdCode>, FixedPatchApplied<HpdCode>, Fw22_0_0, Fw22_0_0, 0x68d58 },
+        { "22.0.0 dock_ready_from_hpd", PatchToggle::MonitorCompat,
+          "0x880240B928051633880200B9", 4, 0,
+          BfiCond, FixedPatch<HpdStatusCall>, FixedPatchApplied<HpdStatusCall>, Fw22_0_0, Fw22_0_0, 0x51bc4 },
+        { "22.0.0 notify_hpd_change", PatchToggle::MonitorCompat,
+          "0xE90F40B92801084A480100379F3E007280050054", 8, 0,
+          TbnzCond, FixedPatch<HpdNoticeBranch>, FixedPatchApplied<HpdNoticeBranch>, Fw22_0_0, Fw22_0_0, 0x50e50 },
+        { "22.0.0 resume_confirmed_sink", PatchToggle::MonitorCompat,
+          "0x6E07009400FF0736E00313AA2F110094", 4, 0,
+          [](uint32_t inst) { return inst == 0x3607ff00; },
+          FixedPatch<ResumeBranch>, FixedPatchApplied<ResumeBranch>, Fw22_0_0, Fw22_0_0, 0x5196c },
     };
+
+    constexpr bool RuleEnabled(PatchToggle toggle, uint32_t fw, const Config &cfg) {
+        if (!cfg.dp_monitor) { return false; }
+        switch (toggle) {
+            case PatchToggle::NoLaneDowngrade:     return cfg.no_lane_downgrade;
+            case PatchToggle::NoBwDowngrade:       return cfg.no_bw_downgrade;
+            case PatchToggle::ForceDpModeC:        return cfg.force_dp_mode_c;
+            case PatchToggle::MonitorCompat:       return fw == Fw22_0_0 || cfg.force_dp_mode_c;
+            case PatchToggle::LegacyDockReady:     return fw != Fw22_0_0 && cfg.force_dp_mode_c;
+            case PatchToggle::ForceFullRenderPass: return cfg.force_full_render_pass;
+        }
+        return false;
+    }
 
     inline bool VersionMatches(uint32_t fw, uint32_t min_fw, uint32_t max_fw) {
         if (min_fw != FwVerAny && fw < min_fw) { return false; }
@@ -226,7 +291,7 @@ namespace ams::mitm::applet::usbdp {
     inline PatchResult MatchRuleInBuffer(const PatchRule &rule, const uint8_t *data, size_t data_size,
                                          size_t *out_patch_offset, PatchData *out_patch_bytes) {
         if (data_size < rule.pattern.size) { return PatchResult::NotFound; }
-        for (size_t i = 0; i + rule.pattern.size <= data_size; ++i) {
+        for (size_t i = 0; i + rule.pattern.size <= data_size; i += sizeof(uint32_t)) {
             size_t c = 0;
             while (c < rule.pattern.size) {
                 if (rule.pattern.data[c] != RegexSkip && rule.pattern.data[c] != data[i + c]) {
@@ -250,6 +315,7 @@ namespace ams::mitm::applet::usbdp {
             const PatchData pd = rule.patch(inst);
             if (patch_pos >= 0 && static_cast<size_t>(patch_pos) + pd.size <= data_size &&
                 rule.applied(data + patch_pos, inst)) {
+                if (out_patch_offset != nullptr) { *out_patch_offset = static_cast<size_t>(patch_pos); }
                 return PatchResult::PatchedAlready;
             }
         }
